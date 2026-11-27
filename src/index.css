@@ -1,0 +1,194 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-ink: #231F1B;
+  --color-brick: #A0431C;
+  --color-paper: #F4F1EA;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    font-size: 16px;
+    color: #1C1917;
+    background-color: #F4F1EA;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  #root {
+    min-height: 100dvh;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid #B4532A;
+    outline-offset: 2px;
+  }
+
+  /* Prevent iOS zoom on mobile form focus (>=16px) */
+  @media (max-width: 639px) {
+    input,
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+  }
+}
+
+/* ---------- Sign-in photo backdrop ---------- */
+.backdrop-slides {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  background-color: #1c1815;
+}
+
+.backdrop-slide {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: center;
+  opacity: 0;
+  transform: scale(1.04);
+  animation: backdrop-fade 32s infinite;
+  will-change: opacity, transform;
+}
+
+.backdrop-slide:first-child {
+  opacity: 1;
+}
+
+.backdrop-shade {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(20, 16, 13, 0.55) 0%, rgba(20, 16, 13, 0.35) 45%, rgba(20, 16, 13, 0.75) 100%);
+}
+
+@keyframes backdrop-fade {
+  0% { opacity: 0; transform: scale(1.04); }
+  6% { opacity: 1; }
+  25% { opacity: 1; }
+  31% { opacity: 0; }
+  100% { opacity: 0; transform: scale(1.12); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backdrop-slide { animation: none !important; opacity: 0; transform: none; }
+  .backdrop-slide:first-child { opacity: 1; }
+}
+
+/* Dashboard hero banner photo */
+.hero-photo {
+  background-size: cover;
+  background-position: center 40%;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.bottom-safe-toast {
+  bottom: calc(4.25rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 1024px) {
+  .bottom-safe-toast {
+    bottom: calc(1.25rem + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@page {
+  size: A4 portrait;
+  margin: 15mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #1C1917 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    font-size: 12pt !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  /* When a document print area is active, hide everything else cleanly */
+  body.has-print-area * {
+    visibility: hidden !important;
+  }
+
+  body.has-print-area #print-area,
+  body.has-print-area #print-area * {
+    visibility: visible !important;
+  }
+
+  body.has-print-area #print-area {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+  }
+
+  #print-area table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  #print-area thead {
+    display: table-header-group;
+  }
+
+  #print-area tr,
+  #print-area .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  #print-area * {
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+}
