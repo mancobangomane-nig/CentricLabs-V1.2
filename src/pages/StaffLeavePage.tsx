@@ -8,7 +8,7 @@ import { LeaveRequest, LeaveType, StaffMember } from '../types';
 import { countSAWorkingDays, formatDisplayDate, getTodayISO } from '../utils/format';
 
 export function StaffLeavePage() {
-  const { staff, leaveRequests, isOwner, toggleClockIn, addLeaveRequest, decideLeaveRequest } = useApp();
+  const { staff, leaveRequests, isOwner, addStaffMember, toggleClockIn, addLeaveRequest, decideLeaveRequest } = useApp();
 
   const [leaveOpen, setLeaveOpen] = useState(false);
   const [staffId, setStaffId] = useState(staff[0]?.id || '');
@@ -18,6 +18,15 @@ export function StaffLeavePage() {
   const [reason, setReason] = useState('');
   const [formErr, setFormErr] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const [staffOpen, setStaffOpen] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newRole, setNewRole] = useState('Operations Assistant');
+  const [newEmail, setNewEmail] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newLeaveBal, setNewLeaveBal] = useState('15');
+  const [newStartDate, setNewStartDate] = useState(getTodayISO());
+  const [staffErr, setStaffErr] = useState('');
 
   const [clockOutTarget, setClockOutTarget] = useState<StaffMember | null>(null);
   const [leaveDecisionTarget, setLeaveDecisionTarget] = useState<{
@@ -30,6 +39,12 @@ export function StaffLeavePage() {
   const startId = useId();
   const endId = useId();
   const reasonId = useId();
+  const newNameId = useId();
+  const newRoleId = useId();
+  const newEmailId = useId();
+  const newPhoneId = useId();
+  const newBalId = useId();
+  const newStartId = useId();
 
   const workingDays = useMemo(() => countSAWorkingDays(startDate, endDate), [startDate, endDate]);
 
@@ -103,6 +118,37 @@ export function StaffLeavePage() {
     }
   };
 
+  const handleCreateStaff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStaffErr('');
+    if (!newName.trim() || !newEmail.trim()) {
+      setStaffErr('Staff name and email are required.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await addStaffMember({
+        name: newName.trim(),
+        role: newRole.trim() || 'Staff Member',
+        email: newEmail.trim(),
+        phone: newPhone.trim(),
+        startDate: newStartDate || getTodayISO(),
+        leaveBalance: Number(newLeaveBal) || 15,
+      });
+      if (!res.ok) {
+        setStaffErr(res.error);
+        return;
+      }
+      setStaffOpen(false);
+      setNewName('');
+      setNewEmail('');
+      setNewPhone('');
+      setNewLeaveBal('15');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -115,18 +161,32 @@ export function StaffLeavePage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setStaffId(staff[0]?.id || '');
-            setFormErr('');
-            setLeaveOpen(true);
-          }}
-          disabled={staff.length === 0}
-          className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 bg-[#231F1B] hover:bg-[#0F0D0B] text-white text-sm font-semibold rounded-lg disabled:opacity-50"
-        >
-          <Plus className="w-4 h-4" aria-hidden="true" /> Request Leave
-        </button>
+        <div className="flex flex-wrap gap-2">
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => {
+                setStaffErr('');
+                setStaffOpen(true);
+              }}
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 border border-stone-300 bg-white hover:bg-stone-50 text-[#231F1B] text-sm font-semibold rounded-lg"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" /> Add Staff Profile
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setStaffId(staff[0]?.id || '');
+              setFormErr('');
+              setLeaveOpen(true);
+            }}
+            disabled={staff.length === 0}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 bg-[#231F1B] hover:bg-[#0F0D0B] text-white text-sm font-semibold rounded-lg disabled:opacity-50"
+          >
+            <Plus className="w-4 h-4" aria-hidden="true" /> Request Leave
+          </button>
+        </div>
       </div>
 
       {/* BCEA Entitlements Reference */}
@@ -145,10 +205,24 @@ export function StaffLeavePage() {
 
       {/* Staff Attendance Cards */}
       {staff.length === 0 ? (
-        <div className="bg-white border border-stone-200 rounded-xl p-10 text-center space-y-2">
+        <div className="bg-white border border-stone-200 rounded-xl p-10 text-center space-y-3">
           <Users className="w-10 h-10 text-stone-500 mx-auto" aria-hidden="true" />
           <h2 className="text-base font-bold text-[#231F1B]">No staff profile linked</h2>
-          <p className="text-sm text-stone-600">No staff record matches your email address.</p>
+          <p className="text-sm text-stone-600">
+            No staff record matches your email address yet.
+          </p>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => {
+                setStaffErr('');
+                setStaffOpen(true);
+              }}
+              className="min-h-[44px] px-4 py-2 bg-[#231F1B] text-white text-sm font-semibold rounded-lg"
+            >
+              Add Staff Profile
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -432,6 +506,125 @@ export function StaffLeavePage() {
         onCancel={() => setLeaveDecisionTarget(null)}
         onConfirm={handleConfirmDecision}
       />
+
+      <Modal
+        open={staffOpen}
+        onClose={() => setStaffOpen(false)}
+        title="Add Staff Attendance Profile"
+        subtitle="Creates or links an attendance & BCEA leave record (use matching login email for staff self-service)."
+        size="sm"
+        closeDisabled={busy}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setStaffOpen(false)}
+              disabled={busy}
+              className="min-h-[44px] px-4 py-2 text-sm border border-stone-300 rounded-lg bg-white text-stone-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="add-staff-form"
+              disabled={busy}
+              className="min-h-[44px] px-5 py-2 text-sm font-semibold rounded-lg bg-[#231F1B] text-white disabled:opacity-60"
+            >
+              {busy ? 'Creating...' : 'Create Staff Profile'}
+            </button>
+          </>
+        }
+      >
+        <form id="add-staff-form" onSubmit={handleCreateStaff} className="space-y-3">
+          {staffErr && (
+            <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-900">
+              {staffErr}
+            </div>
+          )}
+          <div>
+            <label htmlFor={newNameId} className="block text-sm font-medium text-stone-800 mb-1">
+              Full Name <span className="text-red-700">*</span>
+            </label>
+            <input
+              id={newNameId}
+              type="text"
+              required
+              data-autofocus
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              className="w-full px-3 py-2 text-sm border border-stone-300 rounded-lg"
+            />
+          </div>
+          <div>
+            <label htmlFor={newEmailId} className="block text-sm font-medium text-stone-800 mb-1">
+              Work Email <span className="text-red-700">*</span>
+            </label>
+            <input
+              id={newEmailId}
+              type="email"
+              required
+              value={newEmail}
+              onChange={(e) => setNewEmail(e.target.value)}
+              placeholder="name@company.co.za"
+              className="w-full px-3 py-2 text-sm border border-stone-300 rounded-lg"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor={newRoleId} className="block text-sm font-medium text-stone-800 mb-1">
+                Job Title / Role
+              </label>
+              <input
+                id={newRoleId}
+                type="text"
+                value={newRole}
+                onChange={(e) => setNewRole(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-stone-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor={newPhoneId} className="block text-sm font-medium text-stone-800 mb-1">
+                Phone
+              </label>
+              <input
+                id={newPhoneId}
+                type="tel"
+                value={newPhone}
+                onChange={(e) => setNewPhone(e.target.value)}
+                placeholder="+27 82..."
+                className="w-full px-3 py-2 text-sm border border-stone-300 rounded-lg"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor={newStartId} className="block text-sm font-medium text-stone-800 mb-1">
+                Start Date
+              </label>
+              <input
+                id={newStartId}
+                type="date"
+                value={newStartDate}
+                onChange={(e) => setNewStartDate(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-stone-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor={newBalId} className="block text-sm font-medium text-stone-800 mb-1">
+                Annual Leave Days
+              </label>
+              <input
+                id={newBalId}
+                type="text"
+                inputMode="decimal"
+                value={newLeaveBal}
+                onChange={(e) => setNewLeaveBal(e.target.value)}
+                className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-lg"
+              />
+            </div>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

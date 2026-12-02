@@ -18,11 +18,14 @@ import { QuoteInvoiceBuilder } from '../components/QuoteInvoiceBuilder';
 import { QuoteInvoice } from '../types';
 import {
   calcDocumentTotals,
+  centsToRands,
   formatDisplayDate,
   formatZAR,
   getDocumentBalance,
   getTodayISO,
   offsetDateISO,
+  roundHalfUpCents,
+  sumCents,
 } from '../utils/format';
 
 export function DashboardPage() {
@@ -33,6 +36,7 @@ export function DashboardPage() {
     products,
     expenses,
     customers,
+    stockAdjustments,
     settings,
     canWrite,
     isOwner,
@@ -41,7 +45,9 @@ export function DashboardPage() {
     isOffline,
     offlineSimMode,
     setOfflineSimMode,
+    offlineSyncState,
     pendingSyncCount,
+    expiredQueueCount,
     syncIssues,
     syncNow,
     discardQueuedItem,
@@ -59,54 +65,67 @@ export function DashboardPage() {
     () => documents.filter((d) => d.type === 'invoice' && d.status !== 'Draft' && d.status !== 'Voided'),
     [documents]
   );
-
-  // Real 30-day revenue series (zero invented baseline sales)
-  const thirtyDaySeries = useMemo(() => {
-    const byDate = new Map<string, number>();
-    for (const inv of activeInvoices) {
-      const val = calcDocumentTotals(inv).total;
-      byDate.set(inv.issueDate, (byDate.get(inv.issueDate) || 0) + val);
-    }
-    const points: { label: string; value: number }[] = [];
-    for (let offset = -29; offset <= 0; offset++) {
-      const iso = offsetDateISO(offset);
-      points.push({
-        label: formatDisplayDate(iso).slice(0, 6),
-        value: Number((byDate.get(iso) || 0).toFixed(2)),
-      });
-    }
-    return points;
-  }, [activeInvoices]);
-
-  const total30dRevenue = useMemo(
-    () => thirtyDaySeries.reduce((sum, p) => sum + p.value, 0),
-    [thirtyDaySeries]
+  const activeCreditNotes = useMemo(
+    () => documents.filter((d) => d.type === 'credit_note' && d.status !== 'Voided'),
+    [documents]
   );
 
+  // Real 30-day revenue series (integer cents, net of credit notes)
+  const { thirtyDaySeries, total30dRevenue } = useMemo(() => {
+    const byDateCents = new Map<string, number>();
+    for (const inv of activeInvoices) {
+      const valCents = calcDocumentTotals(inv).totalCents;
+      byDateCents.set(inv.issueDate, (byDateCents.get(inv.issueDate) || 0) + valCents);
+    }
+    for (const cn of activeCreditNotes) {
+      const valCents = calcDocumentTotals(cn).totalCents;
+      byDateCents.set(cn.issueDate, (byDateCents.get(cn.issueDate) || 0) - valCents);
+    }
+    const points: { label: string; value: number }[] = [];
+    const windowCents: number[] = [];
+    for (let offset = -29; offset <= 0; offset++) {
+      const iso = offsetDateISO(offset);
+      const dayCents = byDateCents.get(iso) || 0;
+      windowCents.push(dayCents);
+      points.push({
+        label: formatDisplayDate(iso).slice(0, 6),
+        value: centsToRands(Math.max(0, dayCents)),
+      });
+    }
+    return {
+      thirtyDaySeries: points,
+      total30dRevenue: centsToRands(Math.max(0, sumCents(windowCents))),
+    };
+  }, [activeInvoices, activeCreditNotes]);
+
   const todaySales = useMemo(() => {
-    return activeInvoices
-      .filter((d) => d.issueDate === todayISO)
-      .reduce((sum, d) => sum + calcDocumentTotals(d).total, 0);
-  }, [activeInvoices, todayISO]);
+    const invCents = sumCents(
+      activeInvoices.filter((d) => d.issueDate === todayISO).map((d) => calcDocumentTotals(d).totalCents)
+    );
+    const cnCents = sumCents(
+      activeCreditNotes.filter((d) => d.issueDate === todayISO).map((d) => calcDocumentTotals(d).totalCents)
+    );
+    return centsToRands(Math.max(0, invCents - cnCents));
+  }, [activeInvoices, activeCreditNotes, todayISO]);
 
   const unpaidDocs = useMemo(
-    () => activeInvoices.filter((d) => getDocumentBalance(d).balanceCents > 0),
-    [activeInvoices]
+    () => activeInvoices.filter((d) => getDocumentBalance(d, documents).balanceCents > 0),
+    [activeInvoices, documents]
   );
 
   const outstandingBalance = useMemo(
-    () => unpaidDocs.reduce((sum, d) => sum + getDocumentBalance(d).balanceDue, 0),
-    [unpaidDocs]
+    () => centsToRands(sumCents(unpaidDocs.map((d) => getDocumentBalance(d, documents).balanceCents))),
+    [unpaidDocs, documents]
   );
 
   const overdueDocs = useMemo(
-    () => activeInvoices.filter((d) => d.status === 'Overdue'),
-    [activeInvoices]
+    () => activeInvoices.filter((d) => d.status === 'Overdue' && getDocumentBalance(d, documents).balanceCents > 0),
+    [activeInvoices, documents]
   );
 
   const overdueBalance = useMemo(
-    () => overdueDocs.reduce((sum, d) => sum + getDocumentBalance(d).balanceDue, 0),
-    [overdueDocs]
+    () => centsToRands(sumCents(overdueDocs.map((d) => getDocumentBalance(d, documents).balanceCents))),
+    [overdueDocs, documents]
   );
 
   const lowStockProducts = useMemo(
@@ -115,7 +134,24 @@ export function DashboardPage() {
   );
 
   const unpaidExpensesTotal = useMemo(
-    () => expenses.filter((e) => !e.paid).reduce((s, e) => s + e.amount, 0),
+    () =>
+      centsToRands(
+        sumCents(
+          expenses
+            .filter((e) => !e.paid && (e.approvalStatus || 'Approved') !== 'Declined')
+            .map((e) => roundHalfUpCents(e.amount))
+        )
+      ),
+    [expenses]
+  );
+
+  const pendingStockAdjustments = useMemo(
+    () => stockAdjustments.filter((a) => a.status === 'Pending Approval'),
+    [stockAdjustments]
+  );
+
+  const pendingExpenseApprovals = useMemo(
+    () => expenses.filter((e) => (e.approvalStatus || 'Approved') === 'Pending'),
     [expenses]
   );
 
@@ -202,25 +238,75 @@ export function DashboardPage() {
         </div>
       )}
 
+      {/* Owner Financial & Inventory Approval Queue Alerts */}
+      {isOwner && (pendingStockAdjustments.length > 0 || pendingExpenseApprovals.length > 0) && (
+        <div className="p-4 rounded-xl bg-orange-50 border border-orange-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-sm text-orange-950">
+            <strong>Approvals waiting:</strong>{' '}
+            {pendingStockAdjustments.length > 0 && (
+              <span>{pendingStockAdjustments.length} material stock adjustment(s) </span>
+            )}
+            {pendingStockAdjustments.length > 0 && pendingExpenseApprovals.length > 0 && '· '}
+            {pendingExpenseApprovals.length > 0 && (
+              <span>{pendingExpenseApprovals.length} pending expense(s)</span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {pendingStockAdjustments.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActivePage('stock')}
+                className="min-h-[40px] px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#A0431C] text-white"
+              >
+                Review Stock Approvals
+              </button>
+            )}
+            {pendingExpenseApprovals.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActivePage('expenses')}
+                className="min-h-[40px] px-3.5 py-1.5 text-xs font-semibold rounded-lg border border-orange-300 bg-white text-[#231F1B]"
+              >
+                Review Expenses
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Offline Queue & Sync Issues Banner */}
-      {(pendingSyncCount > 0 || isOffline || syncIssues.length > 0) && (
+      {(pendingSyncCount > 0 ||
+        isOffline ||
+        syncIssues.length > 0 ||
+        expiredQueueCount > 0 ||
+        offlineSyncState === 'syncing') && (
         <div className="p-4 rounded-xl bg-stone-900 text-white space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-sm">
               <Clock className="w-4 h-4 text-[#F0B97F]" aria-hidden="true" />
               <span>
-                {isOffline ? 'Offline mode active.' : 'Connection restored.'}{' '}
-                <strong>{pendingSyncCount}</strong> change(s) queued in local storage.
+                {isOffline
+                  ? 'Offline mode active.'
+                  : offlineSyncState === 'syncing'
+                  ? 'Synchronising encrypted queue...'
+                  : 'Connection active.'}{' '}
+                <strong>{pendingSyncCount}</strong> change(s) queued in encrypted browser storage (expires after 24h).
+                {expiredQueueCount > 0
+                  ? ` (${expiredQueueCount} expired item(s) older than 24h were cleared automatically.)`
+                  : ''}
               </span>
             </div>
             <button
               type="button"
               onClick={() => void handleSync()}
-              disabled={syncing || isOffline}
+              disabled={syncing || offlineSyncState === 'syncing' || isOffline}
               className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-[#B4532A] hover:bg-[#A0431C] text-white disabled:opacity-50"
             >
-              <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-              {syncing ? 'Syncing...' : 'Sync Now'}
+              <RefreshCw
+                className={`w-4 h-4 ${syncing || offlineSyncState === 'syncing' ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {syncing || offlineSyncState === 'syncing' ? 'Syncing...' : 'Sync Now'}
             </button>
           </div>
 
@@ -235,14 +321,30 @@ export function DashboardPage() {
                   className="bg-white/10 rounded-lg px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
                 >
                   <div>
-                    <div className="font-semibold">{issue.label}</div>
-                    <div className="text-xs text-red-200">{issue.error}</div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold">{issue.label}</span>
+                      <span
+                        className={`px-2 py-0.5 text-xs font-semibold rounded-md ${
+                          issue.status === 'conflict' || issue.status === 'failed'
+                            ? 'bg-red-500/25 text-red-200'
+                            : 'bg-amber-500/25 text-amber-200'
+                        }`}
+                      >
+                        {issue.status === 'conflict'
+                          ? 'Conflict'
+                          : issue.status === 'failed'
+                          ? 'Rejected'
+                          : `Retrying (attempt ${issue.attempts})`}
+                      </span>
+                    </div>
+                    <div className="text-xs text-red-200 mt-0.5">{issue.error}</div>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => void handleSync()}
-                      className="min-h-[40px] px-3 py-1.5 text-xs font-semibold bg-white text-[#231F1B] rounded-lg"
+                      disabled={isOffline}
+                      className="min-h-[40px] px-3 py-1.5 text-xs font-semibold bg-white text-[#231F1B] rounded-lg disabled:opacity-50"
                     >
                       Retry
                     </button>
@@ -358,7 +460,7 @@ export function DashboardPage() {
           ) : (
             <ul className="divide-y divide-stone-100">
               {unpaidDocs.slice(0, 5).map((doc) => {
-                const bal = getDocumentBalance(doc);
+                const bal = getDocumentBalance(doc, documents);
                 return (
                   <li key={doc.id} className="py-3 flex items-center justify-between gap-3">
                     <div className="min-w-0">

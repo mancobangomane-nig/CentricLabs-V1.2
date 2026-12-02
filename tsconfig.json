@@ -23,6 +23,7 @@
       ]
     },
     "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
     "noEmit": true
   },
   "include": ["src", "server", "shared", "tests", "server.ts"],

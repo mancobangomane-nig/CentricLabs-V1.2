@@ -2,7 +2,7 @@ import React, { useId, useMemo, useState } from 'react';
 import { AlertTriangle, Plus, Search, Trash2 } from 'lucide-react';
 import { isValidSAVatNumber } from '../../shared/validators';
 import { useApp } from '../context/AppContext';
-import { DocumentType, QuoteInvoice } from '../types';
+import { DeliveryStatus, DocumentType, QuoteInvoice, VatTreatment } from '../types';
 import { addDaysToISO, calcDocumentTotals, formatZAR, getTodayISO } from '../utils/format';
 import { Modal } from './Modal';
 
@@ -22,14 +22,39 @@ interface DraftLine {
   unitPriceStr: string;
   discountStr: string;
   costPrice: number;
+  vatTreatment: VatTreatment;
 }
+
+const VAT_LABELS: { id: VatTreatment; label: string }[] = [
+  { id: 'standard', label: '15% Standard VAT' },
+  { id: 'zero_rated', label: '0% Zero-Rated' },
+  { id: 'exempt', label: 'Exempt Supply' },
+  { id: 'non_vatable', label: 'Non-Vatable' },
+];
 
 function makeKey() {
   return `line-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
 export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreated }: QuoteInvoiceBuilderProps) {
-  const { customers, products, settings, isOwner, createDocument, updateDocument } = useApp();
+  const { customers, products, locations, settings, isOwner, createDocument, updateDocument } = useApp();
+
+  const supplierVatRegistered = settings.vatRegistered !== false && isValidSAVatNumber(settings.vatNumber);
+  const defaultVatTreatment: VatTreatment = editingDoc?.vatTreatment
+    ? editingDoc.vatTreatment
+    : editingDoc
+    ? editingDoc.vatEnabled
+      ? 'standard'
+      : 'non_vatable'
+    : supplierVatRegistered && settings.vatEnabledByDefault
+    ? 'standard'
+    : 'non_vatable';
+
+  const defaultLocationId =
+    editingDoc?.locationId ||
+    locations.find((l) => l.isDefault)?.id ||
+    locations[0]?.id ||
+    '';
 
   const isEditing = Boolean(editingDoc);
   const [docType, setDocType] = useState<'quote' | 'invoice'>(
@@ -38,10 +63,11 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
   const [customerId, setCustomerId] = useState(editingDoc?.customerId || customers[0]?.id || '');
   const [customerSearch, setCustomerSearch] = useState('');
   const [issueDate, setIssueDate] = useState(editingDoc?.issueDate || getTodayISO());
+  const [supplyDate, setSupplyDate] = useState(editingDoc?.supplyDate || editingDoc?.issueDate || getTodayISO());
   const [dueDate, setDueDate] = useState(editingDoc?.dueDate || addDaysToISO(getTodayISO(), 14));
-  const [vatEnabled, setVatEnabled] = useState(
-    editingDoc ? editingDoc.vatEnabled : Boolean(settings.vatEnabledByDefault && isValidSAVatNumber(settings.vatNumber))
-  );
+  const [vatTreatment, setVatTreatment] = useState<VatTreatment>(defaultVatTreatment);
+  const [locationId, setLocationId] = useState(defaultLocationId);
+  const [deliveryStatus, setDeliveryStatus] = useState<DeliveryStatus>(editingDoc?.deliveryStatus || 'Sent');
   const [discountStr, setDiscountStr] = useState(String(editingDoc?.discountPercent ?? 0));
   const [notes, setNotes] = useState(editingDoc?.notes || '');
   const [allowBackorder, setAllowBackorder] = useState(Boolean(settings.allowBackorder));
@@ -59,6 +85,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
         unitPriceStr: String(item.unitPrice),
         discountStr: String(item.discountPercent ?? 0),
         costPrice: item.costPrice,
+        vatTreatment: item.vatTreatment || defaultVatTreatment,
       }));
     }
     const firstProd = products[0];
@@ -73,6 +100,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
           unitPriceStr: String(firstProd.price),
           discountStr: '0',
           costPrice: firstProd.cost,
+          vatTreatment: defaultVatTreatment,
         },
       ];
     }
@@ -86,6 +114,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
         unitPriceStr: '0',
         discountStr: '0',
         costPrice: 0,
+        vatTreatment: defaultVatTreatment,
       },
     ];
   });
@@ -93,14 +122,18 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
   const custSearchId = useId();
   const custSelectId = useId();
   const issueId = useId();
+  const supplyId = useId();
   const dueId = useId();
   const discountId = useId();
   const vatId = useId();
+  const locId = useId();
+  const delivId = useId();
   const notesId = useId();
   const backorderId = useId();
 
-  const supplierVatValid = isValidSAVatNumber(settings.vatNumber);
   const selectedCustomer = customers.find((c) => c.id === customerId);
+  const effectiveVatTreatment: VatTreatment = supplierVatRegistered ? vatTreatment : 'non_vatable';
+  const effectiveVatEnabled = effectiveVatTreatment === 'standard' || effectiveVatTreatment === 'zero_rated';
 
   const filteredCustomers = useMemo(() => {
     const q = customerSearch.trim().toLowerCase();
@@ -127,21 +160,29 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
         unitPrice: price,
         costPrice: line.costPrice,
         discountPercent: disc > 0 ? disc : undefined,
+        vatTreatment: supplierVatRegistered ? line.vatTreatment : ('non_vatable' as VatTreatment),
       };
     });
-  }, [lines]);
+  }, [lines, supplierVatRegistered]);
 
   const docDiscountNum = Math.min(isOwner ? 50 : 15, Math.max(0, Number(discountStr) || 0));
   const totals = calcDocumentTotals({
     items: parsedItems,
-    vatEnabled: vatEnabled && supplierVatValid,
+    vatEnabled: effectiveVatEnabled,
+    vatTreatment: effectiveVatTreatment,
     discountPercent: docDiscountNum,
   });
 
-  const needsCustomerVatFields =
-    docType === 'invoice' && vatEnabled && supplierVatValid && totals.total >= 5000;
+  const isTaxInvoiceDoc = docType === 'invoice' && supplierVatRegistered && effectiveVatTreatment !== 'non_vatable';
+  const needsFullTaxInvoiceFields = isTaxInvoiceDoc && totals.total >= 5000;
+  const customerNeedsVatNum = needsFullTaxInvoiceFields && selectedCustomer?.vatRegistered !== false;
 
   const missingOnboarding = !settings.onboardingCompleted && docType === 'invoice';
+
+  const handleDocVatChange = (next: VatTreatment) => {
+    setVatTreatment(next);
+    setLines((prev) => prev.map((l) => ({ ...l, vatTreatment: next })));
+  };
 
   const handleSelectProduct = (lineKey: string, prodId: string) => {
     const prod = products.find((p) => p.id === prodId);
@@ -176,6 +217,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
         unitPriceStr: String(first.price),
         discountStr: '0',
         costPrice: first.cost,
+        vatTreatment: effectiveVatTreatment,
       },
     ]);
   };
@@ -192,6 +234,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
         unitPriceStr: '0',
         discountStr: '0',
         costPrice: 0,
+        vatTreatment: effectiveVatTreatment,
       },
     ]);
   };
@@ -199,7 +242,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
   const validateClient = (targetStatus: 'Draft' | 'Sent'): string[] => {
     const errs: string[] = [];
     if (!selectedCustomer) errs.push('Please select a customer.');
-    if (!issueDate || !dueDate) errs.push('Issue date and due date are required.');
+    if (!issueDate || !supplyDate || !dueDate) errs.push('Issue date, supply date, and due date are required.');
     if (issueDate && dueDate && dueDate < issueDate) {
       errs.push('Due / valid-until date cannot be earlier than the issue date.');
     }
@@ -224,10 +267,16 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
       if (missingOnboarding) {
         errs.push('Complete business onboarding (Company Name, Address, Banking in Settings) before sending invoices.');
       }
-      if (needsCustomerVatFields && selectedCustomer) {
-        if (!selectedCustomer.address || !selectedCustomer.vatNumber || !isValidSAVatNumber(selectedCustomer.vatNumber)) {
+      if (needsFullTaxInvoiceFields && selectedCustomer) {
+        if (!selectedCustomer.address) {
+          errs.push('SARS requires the customer physical address on full Tax Invoices of R 5 000 or more.');
+        }
+        if (
+          customerNeedsVatNum &&
+          (!selectedCustomer.vatNumber || !isValidSAVatNumber(selectedCustomer.vatNumber))
+        ) {
           errs.push(
-            'SARS requires recipient physical address and valid 10-digit VAT number on Tax Invoices of R 5 000 or more.'
+            'This VAT-registered customer requires a 10-digit VAT number on Tax Invoices ≥ R 5 000 (or mark customer as Non-VAT Vendor).'
           );
         }
       }
@@ -254,12 +303,17 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
         customerPhone: selectedCustomer.phone,
         customerAddress: selectedCustomer.address,
         customerVatNumber: selectedCustomer.vatNumber,
+        customerVatRegistered: selectedCustomer.vatRegistered,
         issueDate,
+        supplyDate,
         dueDate,
         items: parsedItems,
-        vatEnabled: vatEnabled && supplierVatValid,
+        vatEnabled: effectiveVatEnabled,
+        vatTreatment: effectiveVatTreatment,
         discountPercent: docDiscountNum,
         status: targetStatus,
+        deliveryStatus: docType === 'invoice' ? (targetStatus === 'Draft' ? 'Not Sent' : deliveryStatus) : undefined,
+        locationId: locationId || undefined,
         notes: notes.trim() || undefined,
         allowBackorder: allowBackorder && isOwner,
       };
@@ -288,14 +342,14 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
   };
 
   const documentTitleLabel =
-    docType === 'quote' ? 'Quotation' : vatEnabled && supplierVatValid ? 'Tax Invoice' : 'Invoice';
+    docType === 'quote' ? 'Quotation' : isTaxInvoiceDoc ? 'Tax Invoice' : 'Invoice';
 
   return (
     <Modal
       open
       onClose={onClose}
       title={isEditing ? `Edit Draft ${editingDoc?.number}` : `Create ${documentTitleLabel}`}
-      subtitle="All line totals, SA 15% VAT, and sequential document numbers are verified server-side."
+      subtitle="All line totals, SA VAT treatments, and sequential document numbers are verified server-side. Issued documents become immutable."
       size="xl"
       closeDisabled={busy}
       footer={
@@ -344,7 +398,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
         )}
 
         {!isEditing && (
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => setDocType('invoice')}
@@ -354,7 +408,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
                   : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
               }`}
             >
-              {vatEnabled && supplierVatValid ? 'Tax Invoice (INV)' : 'Invoice (INV)'}
+              {supplierVatRegistered && effectiveVatTreatment !== 'non_vatable' ? 'Tax Invoice (INV)' : 'Invoice (INV)'}
             </button>
             <button
               type="button"
@@ -370,7 +424,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
           </div>
         )}
 
-        {/* Customer picker + Dates */}
+        {/* Customer picker + Dates + VAT */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2">
             <label htmlFor={custSearchId} className="block text-sm font-medium text-stone-800">
@@ -406,12 +460,16 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
             {selectedCustomer && (
               <div className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-lg px-3 py-2">
                 {selectedCustomer.address || 'No physical address on file'} ·{' '}
-                {selectedCustomer.vatNumber ? `VAT ${selectedCustomer.vatNumber}` : 'No VAT number'}
+                {selectedCustomer.vatRegistered === false
+                  ? 'Non-VAT Vendor'
+                  : selectedCustomer.vatNumber
+                  ? `VAT ${selectedCustomer.vatNumber}`
+                  : 'No VAT number'}
               </div>
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-3 content-start">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 content-start">
             <div>
               <label htmlFor={issueId} className="block text-sm font-medium text-stone-800 mb-1">
                 Issue Date <span className="text-red-700">*</span>
@@ -421,6 +479,18 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
                 type="date"
                 value={issueDate}
                 onChange={(e) => setIssueDate(e.target.value)}
+                className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor={supplyId} className="block text-sm font-medium text-stone-800 mb-1">
+                Supply Date <span className="text-red-700">*</span>
+              </label>
+              <input
+                id={supplyId}
+                type="date"
+                value={supplyDate}
+                onChange={(e) => setSupplyDate(e.target.value)}
                 className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg"
               />
             </div>
@@ -436,9 +506,29 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
                 className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg"
               />
             </div>
+
+            <div>
+              <label htmlFor={vatId} className="block text-sm font-medium text-stone-800 mb-1">
+                VAT Treatment
+              </label>
+              <select
+                id={vatId}
+                disabled={!supplierVatRegistered}
+                value={effectiveVatTreatment}
+                onChange={(e) => handleDocVatChange(e.target.value as VatTreatment)}
+                className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg bg-white disabled:bg-stone-100"
+              >
+                {VAT_LABELS.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div>
               <label htmlFor={discountId} className="block text-sm font-medium text-stone-800 mb-1">
-                Doc Discount % (max {isOwner ? 50 : 15}%)
+                Disc % (max {isOwner ? 50 : 15}%)
               </label>
               <input
                 id={discountId}
@@ -453,36 +543,75 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
                 className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg"
               />
             </div>
-            <div className="flex items-end pb-2">
-              <label htmlFor={vatId} className="flex items-center gap-2 text-sm text-stone-800 cursor-pointer">
-                <input
-                  id={vatId}
-                  type="checkbox"
-                  disabled={!supplierVatValid}
-                  checked={vatEnabled && supplierVatValid}
-                  onChange={(e) => setVatEnabled(e.target.checked)}
-                  className="w-4 h-4 accent-[#A0431C]"
-                />
-                <span>Include 15% VAT</span>
-              </label>
-            </div>
+
+            {docType === 'invoice' && locations.length > 0 && (
+              <div>
+                <label htmlFor={locId} className="block text-sm font-medium text-stone-800 mb-1">
+                  Warehouse
+                </label>
+                <select
+                  id={locId}
+                  value={locationId}
+                  onChange={(e) => setLocationId(e.target.value)}
+                  className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg bg-white"
+                >
+                  {locations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.code} · {loc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
         </div>
 
-        {!supplierVatValid && (
-          <div className="p-3 rounded-lg bg-stone-50 border border-stone-200 text-xs text-stone-700">
-            Supplier VAT number is not configured in Settings — document will be issued as a non-VAT{' '}
-            <strong>Invoice</strong> (not a SARS Tax Invoice).
+        {docType === 'invoice' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-stone-50 border border-stone-200 rounded-lg px-3.5 py-2.5 text-xs text-stone-700">
+            <div>
+              SARS Section 20 Class:{' '}
+              <strong className="text-[#231F1B]">
+                {!supplierVatRegistered || effectiveVatTreatment === 'non_vatable'
+                  ? 'Non-VAT Invoice'
+                  : totals.total > 5000
+                  ? 'Full Tax Invoice (> R 5 000)'
+                  : 'Abridged Tax Invoice (≤ R 5 000)'}
+              </strong>
+            </div>
+            {!isEditing && (
+              <div className="flex items-center gap-2">
+                <label htmlFor={delivId} className="font-medium text-stone-700">
+                  Initial Delivery Status:
+                </label>
+                <select
+                  id={delivId}
+                  value={deliveryStatus}
+                  onChange={(e) => setDeliveryStatus(e.target.value as DeliveryStatus)}
+                  className="px-2.5 py-1.5 text-xs border border-stone-300 rounded-md bg-white"
+                >
+                  <option value="Sent">Sent / Dispatched</option>
+                  <option value="Not Sent">Not Sent (In-Store Hold)</option>
+                  <option value="Delivered">Delivered</option>
+                </select>
+              </div>
+            )}
           </div>
         )}
 
-        {needsCustomerVatFields &&
+        {!supplierVatRegistered && (
+          <div className="p-3 rounded-lg bg-stone-50 border border-stone-200 text-xs text-stone-700">
+            Business is not marked VAT Registered with a valid 10-digit VAT number in Settings — document will be issued
+            as a non-VAT <strong>Invoice</strong>.
+          </div>
+        )}
+
+        {needsFullTaxInvoiceFields &&
           (!selectedCustomer?.address ||
-            !selectedCustomer?.vatNumber ||
-            !isValidSAVatNumber(selectedCustomer.vatNumber)) && (
+            (customerNeedsVatNum && (!selectedCustomer?.vatNumber || !isValidSAVatNumber(selectedCustomer.vatNumber)))) && (
             <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
-              Tax Invoices of R 5 000 or more require the customer&apos;s physical address and 10-digit VAT number. Update
-              their record on the Customers page before sending.
+              Tax Invoices of R 5 000 or more require the customer&apos;s physical address
+              {customerNeedsVatNum ? ' and 10-digit VAT number (or mark customer Non-VAT Vendor)' : ''}. Update their
+              record on the Customers page before sending.
             </div>
           )}
 
@@ -514,12 +643,16 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
             {lines.map((line, index) => {
               const prod = !line.isCustom ? products.find((p) => p.id === line.productId) : undefined;
               const qtyNum = Number(line.quantityStr) || 0;
-              const shortStock = prod && !prod.isService && qtyNum > prod.quantity;
+              const locAvail =
+                prod && !prod.isService && locationId && prod.locationStock
+                  ? prod.locationStock[locationId] ?? prod.quantity
+                  : prod?.quantity ?? 0;
+              const shortStock = prod && !prod.isService && qtyNum > locAvail;
 
               return (
                 <div key={line.key} className="p-3.5 rounded-lg border border-stone-200 bg-stone-50/70 space-y-2.5">
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                    <div className="sm:col-span-5">
+                    <div className="sm:col-span-4">
                       <label htmlFor={`${line.key}-item`} className="block text-xs font-medium text-stone-700 mb-1">
                         {line.isCustom ? `Custom Description #${index + 1}` : `Product / Service #${index + 1}`}
                       </label>
@@ -600,6 +733,30 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
                     </div>
 
                     <div className="sm:col-span-2">
+                      <label htmlFor={`${line.key}-vat`} className="block text-xs font-medium text-stone-700 mb-1">
+                        Line VAT
+                      </label>
+                      <select
+                        id={`${line.key}-vat`}
+                        disabled={!supplierVatRegistered}
+                        value={supplierVatRegistered ? line.vatTreatment : 'non_vatable'}
+                        onChange={(e) =>
+                          setLines((prev) =>
+                            prev.map((l) =>
+                              l.key === line.key ? { ...l, vatTreatment: e.target.value as VatTreatment } : l
+                            )
+                          )
+                        }
+                        className="w-full px-2 py-2 text-sm border border-stone-300 rounded-lg bg-white disabled:bg-stone-100"
+                      >
+                        <option value="standard">15%</option>
+                        <option value="zero_rated">0% Zero</option>
+                        <option value="exempt">Exempt</option>
+                        <option value="non_vatable">None</option>
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-1">
                       <label htmlFor={`${line.key}-disc`} className="block text-xs font-medium text-stone-700 mb-1">
                         Disc %
                       </label>
@@ -613,7 +770,7 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
                             prev.map((l) => (l.key === line.key ? { ...l, discountStr: e.target.value } : l))
                           )
                         }
-                        className="w-full px-2.5 py-2 text-base sm:text-sm font-mono border border-stone-300 rounded-lg bg-white"
+                        className="w-full px-2 py-2 text-base sm:text-sm font-mono border border-stone-300 rounded-lg bg-white"
                       />
                     </div>
 
@@ -633,8 +790,8 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
                   {prod && !prod.isService && (
                     <div className="flex flex-wrap items-center justify-between text-xs">
                       <span className={shortStock ? 'text-red-700 font-semibold' : 'text-stone-600'}>
-                        Available stock: {prod.quantity}
-                        {shortStock ? ' — Exceeds stock on hand!' : ''}
+                        Available at selected warehouse: {locAvail} (Total: {prod.quantity})
+                        {shortStock ? ' — Exceeds available stock!' : ''}
                       </span>
                     </div>
                   )}
@@ -675,21 +832,21 @@ export function QuoteInvoiceBuilder({ initialType, editingDoc, onClose, onCreate
           <div className="bg-stone-50 border border-stone-200 rounded-lg p-4 space-y-1.5 text-sm">
             <div className="flex justify-between text-stone-600">
               <span>Subtotal (Excl. VAT)</span>
-              <span className="font-mono font-medium">{formatZAR(totals.subtotal)}</span>
+              <span className="font-mono font-medium tabular-nums">{formatZAR(totals.subtotal)}</span>
             </div>
             {docDiscountNum > 0 && (
               <div className="flex justify-between text-stone-600">
                 <span>Discount ({docDiscountNum}%)</span>
-                <span className="font-mono text-red-700">-{formatZAR(totals.discountAmount)}</span>
+                <span className="font-mono text-red-700 tabular-nums">-{formatZAR(totals.discountAmount)}</span>
               </div>
             )}
             <div className="flex justify-between text-stone-600">
-              <span>SA VAT ({vatEnabled && supplierVatValid ? '15%' : '0%'})</span>
-              <span className="font-mono font-medium">{formatZAR(totals.vatAmount)}</span>
+              <span>SA VAT (15% on Standard lines)</span>
+              <span className="font-mono font-medium tabular-nums">{formatZAR(totals.vatAmount)}</span>
             </div>
             <div className="flex justify-between pt-2 border-t border-stone-200 text-base font-bold text-[#231F1B]">
               <span>Total (ZAR)</span>
-              <span className="font-mono">{formatZAR(totals.total)}</span>
+              <span className="font-mono tabular-nums">{formatZAR(totals.total)}</span>
             </div>
           </div>
         </div>

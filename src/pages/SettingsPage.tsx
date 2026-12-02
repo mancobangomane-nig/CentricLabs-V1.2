@@ -1,12 +1,17 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useCallback, useEffect, useId, useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   KeyRound,
   Layers,
   Lock,
+  MonitorSmartphone,
   Plus,
+  RefreshCw,
   RotateCcw,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   Upload,
   UserCheck,
@@ -17,22 +22,32 @@ import { getPasswordStrength, isValidSAVatNumber, PASSWORD_MIN_LENGTH } from '..
 import { useApp } from '../context/AppContext';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Modal } from '../components/Modal';
-import { SubscriptionPlanId, TeamAccessUser, UserRole } from '../types';
+import { ActiveSessionInfo, StockValuationMethod, SubscriptionPlanId, TeamAccessUser, UserRole } from '../types';
 
 type SettingsTab = 'company' | 'documents' | 'security' | 'team' | 'plan';
 
 export function SettingsPage() {
   const {
+    meta,
     user,
     settings,
     teamAccess,
     isOwner,
+    notify,
     uploadFile,
     updateSettings,
     changePassword,
+    setupMfa,
+    enableMfa,
+    disableMfa,
+    listSessions,
+    revokeSession,
+    revokeOtherSessions,
+    rotateEncryptionKey,
     addTeamMember,
     updateTeamRole,
     resetTeamPassword,
+    resetTeamMfa,
     setTeamActive,
     deleteTeamMember,
   } = useApp();
@@ -43,6 +58,9 @@ export function SettingsPage() {
   const [companyName, setCompanyName] = useState(settings.companyName);
   const [tradingAs, setTradingAs] = useState(settings.tradingAs);
   const [regNumber, setRegNumber] = useState(settings.regNumber);
+  const [vatRegistered, setVatRegistered] = useState(
+    settings.vatRegistered !== undefined ? Boolean(settings.vatRegistered) : Boolean(settings.vatNumber)
+  );
   const [vatNumber, setVatNumber] = useState(settings.vatNumber);
   const [vatDefault, setVatDefault] = useState(settings.vatEnabledByDefault);
   const [address, setAddress] = useState(settings.address);
@@ -59,14 +77,33 @@ export function SettingsPage() {
   // Document & Stock settings
   const [invPrefix, setInvPrefix] = useState(settings.invoicePrefix || 'INV');
   const [quoPrefix, setQuoPrefix] = useState(settings.quotePrefix || 'QUO');
+  const [cnPrefix, setCnPrefix] = useState(settings.creditNotePrefix || 'CN');
   const [nextInv, setNextInv] = useState(String(settings.nextInvoiceNumber || 1));
   const [nextQuo, setNextQuo] = useState(String(settings.nextQuoteNumber || 1));
+  const [nextCn, setNextCn] = useState(String(settings.nextCreditNoteNumber || 1));
+  const [valuationMethod, setValuationMethod] = useState<StockValuationMethod>(
+    settings.valuationMethod || 'weighted_average'
+  );
+  const [materialThreshold, setMaterialThreshold] = useState(
+    String(settings.materialAdjustmentThreshold ?? 5000)
+  );
   const [allowBackorder, setAllowBackorder] = useState(Boolean(settings.allowBackorder));
 
-  // Security (change password)
+  // Security (change password, TOTP MFA, active sessions, key rotation)
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [pwErr, setPwErr] = useState('');
+
+  const [mfaSetupData, setMfaSetupData] = useState<{ secret: string; otpauthUri: string } | null>(null);
+  const [mfaPw, setMfaPw] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaErr, setMfaErr] = useState('');
+  const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
+
+  const [sessions, setSessions] = useState<ActiveSessionInfo[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [rotateConfirmOpen, setRotateConfirmOpen] = useState(false);
+  const [resetMfaTarget, setResetMfaTarget] = useState<TeamAccessUser | null>(null);
 
   // Team management
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -87,6 +124,7 @@ export function SettingsPage() {
   const compId = useId();
   const tradId = useId();
   const regId = useId();
+  const vatRegCheckId = useId();
   const vatNoId = useId();
   const vatDefId = useId();
   const addrId = useId();
@@ -100,11 +138,17 @@ export function SettingsPage() {
   const logoInputId = useId();
   const invPrefId = useId();
   const quoPrefId = useId();
+  const cnPrefId = useId();
   const nextInvId = useId();
   const nextQuoId = useId();
+  const nextCnId = useId();
+  const valMethodId = useId();
+  const matThresholdId = useId();
   const backorderId = useId();
   const curPwId = useId();
   const newPwId = useId();
+  const mfaPwId = useId();
+  const mfaCodeId = useId();
   const invNameId = useId();
   const invEmailId = useId();
   const invRoleId = useId();
@@ -123,13 +167,36 @@ export function SettingsPage() {
   }, [settings.nextQuoteNumber]);
 
   useEffect(() => {
+    setNextCn(String(settings.nextCreditNoteNumber || 1));
+  }, [settings.nextCreditNoteNumber]);
+
+  useEffect(() => {
     setLogoUrl(settings.logoUrl || '');
   }, [settings.logoUrl]);
+
+  const loadActiveSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    try {
+      const res = await listSessions();
+      if (res.ok) {
+        setSessions(res.data);
+      }
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, [listSessions]);
+
+  useEffect(() => {
+    if (tab === 'security') {
+      void loadActiveSessions();
+    }
+  }, [tab, loadActiveSessions]);
 
   const switchTab = (nextTab: SettingsTab) => {
     setTab(nextTab);
     setSettingsErr('');
     setPwErr('');
+    setMfaErr('');
   };
 
   const handleSaveCompany = async (e: React.FormEvent) => {
@@ -141,8 +208,9 @@ export function SettingsPage() {
         companyName: companyName.trim(),
         tradingAs: tradingAs.trim(),
         regNumber: regNumber.trim(),
-        vatNumber: vatNumber.trim(),
-        vatEnabledByDefault: vatValid ? vatDefault : false,
+        vatRegistered,
+        vatNumber: vatRegistered ? vatNumber.trim() : '',
+        vatEnabledByDefault: vatRegistered && vatValid ? vatDefault : false,
         address: address.trim(),
         phone: phone.trim(),
         email: email.trim(),
@@ -180,8 +248,12 @@ export function SettingsPage() {
       const res = await updateSettings({
         invoicePrefix: invPrefix.trim().toUpperCase() || 'INV',
         quotePrefix: quoPrefix.trim().toUpperCase() || 'QUO',
+        creditNotePrefix: cnPrefix.trim().toUpperCase() || 'CN',
         nextInvoiceNumber: Number(nextInv) || 1,
         nextQuoteNumber: Number(nextQuo) || 1,
+        nextCreditNoteNumber: Number(nextCn) || 1,
+        valuationMethod,
+        materialAdjustmentThreshold: Math.max(0, Number(materialThreshold) || 0),
         allowBackorder,
       });
       if (!res.ok) setSettingsErr(res.error);
@@ -250,6 +322,72 @@ export function SettingsPage() {
       await updateSettings({ plan });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleStartMfaSetup = async () => {
+    setMfaErr('');
+    setBackupCodes(null);
+    setBusy(true);
+    try {
+      const res = await setupMfa();
+      if (!res.ok) {
+        setMfaErr(res.error);
+        return;
+      }
+      setMfaSetupData(res.data);
+      setMfaPw('');
+      setMfaCode('');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEnableMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMfaErr('');
+    setBusy(true);
+    try {
+      const res = await enableMfa(mfaPw, mfaCode.trim());
+      if (!res.ok) {
+        setMfaErr(res.error);
+        return;
+      }
+      setMfaSetupData(null);
+      setMfaPw('');
+      setMfaCode('');
+      setBackupCodes(res.data.backupCodes);
+      void loadActiveSessions();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisableMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMfaErr('');
+    setBusy(true);
+    try {
+      const res = await disableMfa(mfaPw, mfaCode.trim());
+      if (!res.ok) {
+        setMfaErr(res.error);
+        return;
+      }
+      setMfaPw('');
+      setMfaCode('');
+      setBackupCodes(null);
+      void loadActiveSessions();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(`${label} copied to clipboard.`, 'success');
+    } catch {
+      notify(`Copy manually from the box above (${label}).`, 'warning');
     }
   };
 
@@ -397,28 +535,48 @@ export function SettingsPage() {
                 id={vatNoId}
                 type="text"
                 inputMode="numeric"
-                value={vatNumber}
+                disabled={!vatRegistered}
+                value={vatRegistered ? vatNumber : ''}
                 onChange={(e) => setVatNumber(e.target.value)}
-                placeholder="4190284751"
-                className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg"
+                placeholder={vatRegistered ? '4190284751' : 'Enable VAT vendor registration below'}
+                className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg disabled:bg-stone-100"
               />
             </div>
           </div>
 
-          <label htmlFor={vatDefId} className="flex items-center gap-2.5 text-sm text-stone-800 cursor-pointer">
-            <input
-              id={vatDefId}
-              type="checkbox"
-              disabled={!vatValid}
-              checked={vatValid && vatDefault}
-              onChange={(e) => setVatDefault(e.target.checked)}
-              className="w-4 h-4 accent-[#A0431C]"
-            />
-            <span>
-              Enable 15% SA VAT by default on new quotes &amp; invoices{' '}
-              {!vatValid && <span className="text-xs text-stone-600">(requires valid VAT number above)</span>}
-            </span>
-          </label>
+          <div className="space-y-2">
+            <label htmlFor={vatRegCheckId} className="flex items-center gap-2.5 text-sm text-stone-800 cursor-pointer">
+              <input
+                id={vatRegCheckId}
+                type="checkbox"
+                checked={vatRegistered}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setVatRegistered(checked);
+                  if (!checked) setVatDefault(false);
+                }}
+                className="w-4 h-4 accent-[#A0431C]"
+              />
+              <span>Business is registered with SARS for VAT (standard/zero-rated tax invoices)</span>
+            </label>
+
+            <label htmlFor={vatDefId} className="flex items-center gap-2.5 text-sm text-stone-800 cursor-pointer">
+              <input
+                id={vatDefId}
+                type="checkbox"
+                disabled={!vatRegistered || !vatValid}
+                checked={vatRegistered && vatValid && vatDefault}
+                onChange={(e) => setVatDefault(e.target.checked)}
+                className="w-4 h-4 accent-[#A0431C]"
+              />
+              <span>
+                Enable 15% SA VAT by default on new quotes &amp; invoices{' '}
+                {(!vatRegistered || !vatValid) && (
+                  <span className="text-xs text-stone-600">(requires VAT registration + valid 10-digit VAT number)</span>
+                )}
+              </span>
+            </label>
+          </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="md:col-span-3">
@@ -582,7 +740,7 @@ export function SettingsPage() {
 
       {tab === 'documents' && isOwner && (
         <form onSubmit={handleSaveDocuments} className="bg-white border border-stone-200 rounded-xl p-6 space-y-5 max-w-2xl">
-          <h2 className="text-base font-bold text-[#231F1B]">Sequential Numbering &amp; Inventory Rules</h2>
+          <h2 className="text-base font-bold text-[#231F1B]">Sequential Numbering, Costing &amp; Stock Rules</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor={invPrefId} className="block text-sm font-medium text-stone-800 mb-1">
@@ -634,6 +792,58 @@ export function SettingsPage() {
                 className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg"
               />
             </div>
+            <div>
+              <label htmlFor={cnPrefId} className="block text-sm font-medium text-stone-800 mb-1">
+                Credit Note Prefix
+              </label>
+              <input
+                id={cnPrefId}
+                type="text"
+                value={cnPrefix}
+                onChange={(e) => setCnPrefix(e.target.value)}
+                className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor={nextCnId} className="block text-sm font-medium text-stone-800 mb-1">
+                Next Credit Note Number
+              </label>
+              <input
+                id={nextCnId}
+                type="text"
+                inputMode="numeric"
+                value={nextCn}
+                onChange={(e) => setNextCn(e.target.value)}
+                className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor={valMethodId} className="block text-sm font-medium text-stone-800 mb-1">
+                Inventory Valuation Method
+              </label>
+              <select
+                id={valMethodId}
+                value={valuationMethod}
+                onChange={(e) => setValuationMethod(e.target.value as StockValuationMethod)}
+                className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg bg-white"
+              >
+                <option value="weighted_average">Weighted Average Cost</option>
+                <option value="fifo">FIFO (First-In, First-Out Lots)</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor={matThresholdId} className="block text-sm font-medium text-stone-800 mb-1">
+                Material Adjustment Approval Threshold (ZAR)
+              </label>
+              <input
+                id={matThresholdId}
+                type="text"
+                inputMode="decimal"
+                value={materialThreshold}
+                onChange={(e) => setMaterialThreshold(e.target.value)}
+                className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg"
+              />
+            </div>
           </div>
 
           <label htmlFor={backorderId} className="flex items-center gap-2.5 text-sm text-stone-800 cursor-pointer">
@@ -652,71 +862,377 @@ export function SettingsPage() {
             disabled={busy}
             className="min-h-[44px] px-5 py-2.5 bg-[#231F1B] hover:bg-[#0F0D0B] text-white text-sm font-semibold rounded-lg disabled:opacity-60"
           >
-            {busy ? 'Saving...' : 'Save Numbering Settings'}
+            {busy ? 'Saving...' : 'Save Numbering & Stock Settings'}
           </button>
         </form>
       )}
 
       {tab === 'security' && (
-        <form onSubmit={handlePasswordChange} className="bg-white border border-stone-200 rounded-xl p-6 space-y-4 max-w-lg">
-          <h2 className="text-base font-bold text-[#231F1B] flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-[#A0431C]" aria-hidden="true" />
-            Change Account Password
-          </h2>
-          <p className="text-sm text-stone-600">
-            Changing your password rotates your session token version and signs out all other active sessions.
-          </p>
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Password Change */}
+            <form onSubmit={handlePasswordChange} className="bg-white border border-stone-200 rounded-xl p-6 space-y-4">
+              <h2 className="text-base font-bold text-[#231F1B] flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#A0431C]" aria-hidden="true" />
+                Change Account Password
+              </h2>
+              <p className="text-sm text-stone-600">
+                Changing your password rotates your session token version and signs out all other active sessions.
+              </p>
 
-          {pwErr && (
-            <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-900">
-              {pwErr}
+              {pwErr && (
+                <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-900">
+                  {pwErr}
+                </div>
+              )}
+
+              <div>
+                <label htmlFor={curPwId} className="block text-sm font-medium text-stone-800 mb-1">
+                  Current Password <span className="text-red-700">*</span>
+                </label>
+                <input
+                  id={curPwId}
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={currentPw}
+                  onChange={(e) => setCurrentPw(e.target.value)}
+                  className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={newPwId} className="block text-sm font-medium text-stone-800 mb-1">
+                  New Password (min {PASSWORD_MIN_LENGTH} characters) <span className="text-red-700">*</span>
+                </label>
+                <input
+                  id={newPwId}
+                  type="password"
+                  required
+                  autoComplete="new-password"
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg"
+                />
+                {newPw && (
+                  <div className="mt-2 text-xs text-stone-600">
+                    Strength: <strong className="text-[#231F1B]">{pwStrength.label}</strong> ·{' '}
+                    {pwStrength.checks.length ? '✓ Length OK' : `Needs ${PASSWORD_MIN_LENGTH}+ chars`}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="min-h-[44px] px-5 py-2.5 bg-[#231F1B] hover:bg-[#0F0D0B] text-white text-sm font-semibold rounded-lg disabled:opacity-60"
+              >
+                {busy ? 'Updating...' : 'Update Password'}
+              </button>
+            </form>
+
+            {/* Authenticator TOTP MFA */}
+            <div className="bg-white border border-stone-200 rounded-xl p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-[#231F1B] flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-[#A0431C]" aria-hidden="true" />
+                  Two-Factor Authentication (TOTP)
+                </h2>
+                <span
+                  className={`px-2.5 py-1 rounded-md text-xs font-semibold ${
+                    user?.mfaEnabled ? 'bg-emerald-50 text-emerald-800' : 'bg-stone-100 text-stone-700'
+                  }`}
+                >
+                  {user?.mfaEnabled ? 'Enabled' : 'Not Enabled'}
+                </span>
+              </div>
+
+              <p className="text-sm text-stone-600">
+                Protect your account with a 6-digit code from an authenticator app (Google Authenticator, Authy, 1Password).
+              </p>
+
+              {mfaErr && (
+                <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-900">
+                  {mfaErr}
+                </div>
+              )}
+
+              {backupCodes && backupCodes.length > 0 && (
+                <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 space-y-2">
+                  <div className="text-xs font-bold uppercase tracking-wide text-amber-900">
+                    Save Your Single-Use Backup Recovery Codes
+                  </div>
+                  <p className="text-xs text-amber-900">
+                    Store these codes safely offline. Each code works once if you lose access to your authenticator app.
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5 font-mono text-xs bg-white p-3 rounded border border-amber-200">
+                    {backupCodes.map((c) => (
+                      <div key={c} className="text-[#231F1B] font-semibold">
+                        {c}
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(backupCodes.join('\n'), 'Backup codes')}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-amber-300 text-amber-950"
+                  >
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" /> Copy Recovery Codes
+                  </button>
+                </div>
+              )}
+
+              {!user?.mfaEnabled ? (
+                !mfaSetupData ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleStartMfaSetup()}
+                    className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2.5 bg-[#A0431C] hover:bg-[#6E2D10] text-white text-sm font-semibold rounded-lg disabled:opacity-60"
+                  >
+                    <ShieldCheck className="w-4 h-4" aria-hidden="true" /> Set Up Authenticator App
+                  </button>
+                ) : (
+                  <form onSubmit={handleEnableMfa} className="space-y-3 pt-1">
+                    <div className="p-3 rounded-lg bg-stone-50 border border-stone-200 space-y-2 text-xs">
+                      <div className="font-semibold text-[#231F1B]">1. Add this key to your authenticator app</div>
+                      <div className="flex items-center justify-between gap-2 bg-white px-3 py-2 rounded border border-stone-200 font-mono text-sm">
+                        <span className="break-all select-all">{mfaSetupData.secret}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(mfaSetupData.secret, 'Authenticator secret')}
+                          className="shrink-0 p-1.5 rounded hover:bg-stone-100 text-stone-700"
+                          aria-label="Copy secret key"
+                        >
+                          <Copy className="w-4 h-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-stone-600 truncate">URI: {mfaSetupData.otpauthUri}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(mfaSetupData.otpauthUri, 'otpauth URI')}
+                          className="shrink-0 text-[#A0431C] font-semibold underline"
+                        >
+                          Copy URI
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor={mfaPwId} className="block text-sm font-medium text-stone-800 mb-1">
+                        Current Password <span className="text-red-700">*</span>
+                      </label>
+                      <input
+                        id={mfaPwId}
+                        type="password"
+                        required
+                        value={mfaPw}
+                        onChange={(e) => setMfaPw(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-stone-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor={mfaCodeId} className="block text-sm font-medium text-stone-800 mb-1">
+                        6-Digit Verification Code <span className="text-red-700">*</span>
+                      </label>
+                      <input
+                        id={mfaCodeId}
+                        type="text"
+                        required
+                        inputMode="numeric"
+                        value={mfaCode}
+                        onChange={(e) => setMfaCode(e.target.value)}
+                        placeholder="123456"
+                        className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-lg"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="min-h-[44px] px-4 py-2 bg-[#231F1B] text-white text-sm font-semibold rounded-lg disabled:opacity-60"
+                      >
+                        {busy ? 'Verifying...' : 'Enable MFA'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMfaSetupData(null);
+                          setMfaErr('');
+                        }}
+                        className="min-h-[44px] px-4 py-2 border border-stone-300 text-sm rounded-lg bg-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )
+              ) : (
+                <form onSubmit={handleDisableMfa} className="space-y-3 pt-1">
+                  <div className="text-xs text-stone-600">
+                    Backup recovery codes remaining:{' '}
+                    <strong className="font-mono text-[#231F1B]">{user.mfaBackupCodesRemaining ?? 0}</strong>
+                  </div>
+                  <div>
+                    <label htmlFor={mfaPwId} className="block text-sm font-medium text-stone-800 mb-1">
+                      Current Password to Disable <span className="text-red-700">*</span>
+                    </label>
+                    <input
+                      id={mfaPwId}
+                      type="password"
+                      required
+                      value={mfaPw}
+                      onChange={(e) => setMfaPw(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={mfaCodeId} className="block text-sm font-medium text-stone-800 mb-1">
+                      6-Digit Authenticator or Backup Code <span className="text-red-700">*</span>
+                    </label>
+                    <input
+                      id={mfaCodeId}
+                      type="text"
+                      required
+                      value={mfaCode}
+                      onChange={(e) => setMfaCode(e.target.value)}
+                      placeholder="123456 or ABCD-EFGH"
+                      className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="min-h-[44px] px-4 py-2 border border-red-300 bg-red-50 hover:bg-red-100 text-red-900 text-sm font-semibold rounded-lg disabled:opacity-60"
+                  >
+                    {busy ? 'Disabling...' : 'Disable Two-Factor Authentication'}
+                  </button>
+                </form>
+              )}
             </div>
-          )}
-
-          <div>
-            <label htmlFor={curPwId} className="block text-sm font-medium text-stone-800 mb-1">
-              Current Password <span className="text-red-700">*</span>
-            </label>
-            <input
-              id={curPwId}
-              type="password"
-              required
-              autoComplete="current-password"
-              value={currentPw}
-              onChange={(e) => setCurrentPw(e.target.value)}
-              className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg"
-            />
           </div>
 
-          <div>
-            <label htmlFor={newPwId} className="block text-sm font-medium text-stone-800 mb-1">
-              New Password (min {PASSWORD_MIN_LENGTH} characters) <span className="text-red-700">*</span>
-            </label>
-            <input
-              id={newPwId}
-              type="password"
-              required
-              autoComplete="new-password"
-              value={newPw}
-              onChange={(e) => setNewPw(e.target.value)}
-              className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg"
-            />
-            {newPw && (
-              <div className="mt-2 text-xs text-stone-600">
-                Strength: <strong className="text-[#231F1B]">{pwStrength.label}</strong> ·{' '}
-                {pwStrength.checks.length ? '✓ Length OK' : `Needs ${PASSWORD_MIN_LENGTH}+ chars`}
+          {/* Active Sessions Management */}
+          <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-stone-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-[#231F1B] flex items-center gap-2">
+                  <MonitorSmartphone className="w-4 h-4 text-[#A0431C]" aria-hidden="true" />
+                  Active Signed-In Sessions ({sessions.length})
+                </h2>
+                <p className="text-xs text-stone-600">
+                  Server-tracked sessions expire after 2 hours of inactivity or 8 hours absolute lifetime.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={sessionsLoading}
+                  onClick={() => void loadActiveSessions()}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-stone-300 bg-white text-[#231F1B]"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${sessionsLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  Refresh
+                </button>
+                {sessions.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await revokeOtherSessions();
+                        await loadActiveSessions();
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#231F1B] text-white disabled:opacity-60"
+                  >
+                    Sign Out Other Sessions
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {sessions.length === 0 ? (
+              <div className="p-6 text-sm text-stone-600">
+                {sessionsLoading ? 'Loading sessions...' : 'No active sessions reported.'}
+              </div>
+            ) : (
+              <div className="divide-y divide-stone-100">
+                {sessions.map((s) => (
+                  <div key={s.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-sm font-semibold text-[#231F1B] flex items-center gap-2">
+                        <span className="truncate">{s.userAgent || 'Browser session'}</span>
+                        {s.isCurrent && (
+                          <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-emerald-50 text-emerald-800 border border-emerald-200 shrink-0">
+                            Current Session
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-stone-600 font-mono">
+                        IP: {s.ip} · Last active {new Date(s.lastActivityAt).toLocaleString('en-ZA', { timeZone: 'Africa/Johannesburg' })} SAST
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const res = await revokeSession(s.id);
+                          if (res.ok && !res.data.signedOut) {
+                            await loadActiveSessions();
+                          }
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border border-red-200 bg-red-50 text-red-800 shrink-0"
+                    >
+                      {s.isCurrent ? 'Sign Out Here' : 'Revoke Session'}
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>
 
-          <button
-            type="submit"
-            disabled={busy}
-            className="min-h-[44px] px-5 py-2.5 bg-[#231F1B] hover:bg-[#0F0D0B] text-white text-sm font-semibold rounded-lg disabled:opacity-60"
-          >
-            {busy ? 'Updating...' : 'Update Password'}
-          </button>
-        </form>
+          {/* Encryption & Key Rotation (Owner-Only) */}
+          {isOwner && (
+            <div className="bg-white border border-stone-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-[#231F1B] flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-[#A0431C]" aria-hidden="true" />
+                  At-Rest AES-256-GCM Encryption &amp; Key Versioning
+                </h2>
+                <p className="text-sm text-stone-600">
+                  Status:{' '}
+                  <strong className="text-[#231F1B]">
+                    {meta.encryption?.enabled
+                      ? `Active (Key ID: ${meta.encryption.activeKeyId || 'default'})`
+                      : meta.encryptionAtRest
+                      ? 'Active'
+                      : 'Key not configured in development mode'}
+                  </strong>
+                  {meta.encryption?.mandatory ? ' · Mandatory in production' : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy || !(meta.encryption?.enabled || meta.encryptionAtRest)}
+                onClick={() => setRotateConfirmOpen(true)}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-[#231F1B] hover:bg-[#0F0D0B] text-white disabled:opacity-50 shrink-0"
+              >
+                <RefreshCw className="w-4 h-4" aria-hidden="true" /> Rotate Encryption Key
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       {tab === 'team' && isOwner && (
@@ -757,7 +1273,8 @@ export function SettingsPage() {
                       {member.name} {isSelf && <span className="text-xs text-[#A0431C]">(You)</span>}
                     </div>
                     <div className="text-xs text-stone-600">
-                      {member.email} · {member.active ? 'Active' : 'Deactivated'}
+                      {member.email} · {member.active ? 'Active' : 'Deactivated'} ·{' '}
+                      {member.mfaEnabled ? 'MFA Enabled' : 'MFA Off'}
                       {member.mustChangePassword ? ' · Must change temp password' : ''}
                     </div>
                   </div>
@@ -788,6 +1305,15 @@ export function SettingsPage() {
                         >
                           <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" /> Reset PW
                         </button>
+                        {member.mfaEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => setResetMfaTarget(member)}
+                            className="min-h-[40px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg border border-amber-300 bg-amber-50 text-amber-900"
+                          >
+                            <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" /> Reset MFA
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setToggleActiveTarget(member)}
@@ -1050,6 +1576,45 @@ export function SettingsPage() {
           try {
             await deleteTeamMember(removeTarget.id);
             setRemoveTarget(null);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(resetMfaTarget)}
+        title={`Reset Two-Factor Auth for ${resetMfaTarget?.name}?`}
+        message="This clears their authenticator secret and revokes active sessions so they can sign in with email and password again."
+        confirmLabel="Reset MFA"
+        tone="warning"
+        busy={busy}
+        onCancel={() => setResetMfaTarget(null)}
+        onConfirm={async () => {
+          if (!resetMfaTarget) return;
+          setBusy(true);
+          try {
+            await resetTeamMfa(resetMfaTarget.id);
+            setResetMfaTarget(null);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={rotateConfirmOpen}
+        title="Rotate Workspace Encryption Key?"
+        message="Creates an encrypted backup snapshot first, then re-encrypts workspace secrets and uploads using the currently active DATA_ENCRYPTION_KEY_ID."
+        confirmLabel="Rotate Encryption Key"
+        tone="primary"
+        busy={busy}
+        onCancel={() => setRotateConfirmOpen(false)}
+        onConfirm={async () => {
+          setBusy(true);
+          try {
+            await rotateEncryptionKey();
+            setRotateConfirmOpen(false);
           } finally {
             setBusy(false);
           }

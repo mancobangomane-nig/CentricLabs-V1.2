@@ -1,26 +1,45 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
+  ActiveSessionInfo,
   AuditLogEntry,
   AuthUser,
   BusinessSettings,
   Customer,
   DataDeletionRequest,
+  DeliveryStatus,
   EmailMessage,
   Expense,
+  GoodsReceivedNote,
   HRDocument,
   HRReminder,
+  InventoryLocation,
   LeaveRequest,
   PageId,
   PaymentMethod,
   Product,
+  PurchaseOrder,
   QuoteInvoice,
   StaffMember,
+  StockAdjustmentRequest,
   StockMovement,
+  Stocktake,
+  Supplier,
   TeamAccessUser,
   UploadPurpose,
   UserConsentRecord,
   UserRole,
+  VoidDisposition,
 } from '../types';
+import {
+  clearAllOfflineQueues,
+  clearOfflineQueueForIdentity,
+  computeOperationFingerprint,
+  loadEncryptedOfflineQueue,
+  OFFLINE_QUEUE_TTL_MS,
+  OfflineItemStatus,
+  QueuedRequest,
+  saveEncryptedOfflineQueue,
+} from '../utils/offlineStore';
 
 export type ToastTone = 'success' | 'info' | 'warning' | 'error';
 
@@ -34,22 +53,90 @@ export interface SyncIssue {
   id: string;
   label: string;
   error: string;
+  status: OfflineItemStatus;
+  attempts: number;
 }
+
+export type OfflineSyncState = 'online' | 'offline' | 'queued' | 'syncing' | 'attention';
 
 export interface ServerMeta {
   demo: boolean;
   mailConfigured: boolean;
   policyVersion: string;
   encryptionAtRest: boolean;
+  encryption?: {
+    enabled: boolean;
+    mandatory: boolean;
+    activeKeyId: string | null;
+  };
 }
 
 export type ActionResult<T = void> =
   | { ok: true; data: T; warnings?: string[] }
-  | { ok: false; error: string; status?: number; requiresExpiredConfirm?: boolean };
+  | {
+      ok: false;
+      error: string;
+      status?: number;
+      requiresExpiredConfirm?: boolean;
+      requiresDuplicateConfirm?: boolean;
+      hasActivePayments?: boolean;
+      currentVersion?: number;
+    };
+
+export interface ReconciliationSummary {
+  summary: {
+    totalInvoiced: number;
+    totalCredited: number;
+    netReceivable: number;
+    totalCollected: number;
+    totalReversed: number;
+    totalRefunded: number;
+    outstanding: number;
+  };
+  rows: Array<{
+    documentId: string;
+    number: string;
+    issueDate: string;
+    dueDate: string;
+    customerName: string;
+    status: string;
+    total: number;
+    creditedAmount: number;
+    netTotal: number;
+    paidAmount: number;
+    reversedAmount: number;
+    refundedAmount: number;
+    balanceDue: number;
+    paymentCount: number;
+    creditNoteCount: number;
+  }>;
+}
+
+export interface InventoryValuationReport {
+  method: 'weighted_average' | 'fifo';
+  totalValuation: number;
+  totalValuationCents: number;
+  items: Array<{
+    productId: string;
+    sku: string;
+    name: string;
+    quantity: number;
+    weightedAvgCost: number;
+    valuationAmount: number;
+    valuationCents: number;
+    fifoLotCount: number;
+  }>;
+}
 
 interface WorkspaceState {
   products: Product[];
   stockMovements: StockMovement[];
+  locations: InventoryLocation[];
+  suppliers: Supplier[];
+  purchaseOrders: PurchaseOrder[];
+  goodsReceivedNotes: GoodsReceivedNote[];
+  stocktakes: Stocktake[];
+  stockAdjustments: StockAdjustmentRequest[];
   customers: Customer[];
   documents: QuoteInvoice[];
   expenses: Expense[];
@@ -68,6 +155,7 @@ interface WorkspaceState {
 const EMPTY_SETTINGS: BusinessSettings = {
   companyName: '',
   tradingAs: '',
+  vatRegistered: false,
   vatNumber: '',
   regNumber: '',
   address: '',
@@ -87,13 +175,24 @@ const EMPTY_SETTINGS: BusinessSettings = {
   nextInvoiceNumber: 1,
   nextQuoteNumber: 1,
   nextCreditNoteNumber: 1,
+  nextPoNumber: 1,
+  nextGrnNumber: 1,
+  nextStocktakeNumber: 1,
   allowBackorder: false,
+  valuationMethod: 'weighted_average',
+  materialAdjustmentThreshold: 5000,
   onboardingCompleted: false,
 };
 
 const EMPTY_WORKSPACE: WorkspaceState = {
   products: [],
   stockMovements: [],
+  locations: [],
+  suppliers: [],
+  purchaseOrders: [],
+  goodsReceivedNotes: [],
+  stocktakes: [],
+  stockAdjustments: [],
   customers: [],
   documents: [],
   expenses: [],
@@ -108,16 +207,6 @@ const EMPTY_WORKSPACE: WorkspaceState = {
   auditLog: [],
   lastSynced: '—',
 };
-
-interface QueuedRequest {
-  id: string;
-  label: string;
-  url: string;
-  method: string;
-  body?: unknown;
-  idempotencyKey: string;
-  error?: string;
-}
 
 const PAGE_TITLES: Record<PageId, string> = {
   dashboard: 'Dashboard',
@@ -167,37 +256,20 @@ function makeUuid(): string {
   return `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function getQueueStorageKey(userId: string): string {
-  return `cl_offline_queue_${userId}`;
-}
-
-function loadOfflineQueue(userId: string): QueuedRequest[] {
-  try {
-    const raw = localStorage.getItem(getQueueStorageKey(userId));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveOfflineQueue(userId: string, queue: QueuedRequest[]): void {
-  try {
-    if (queue.length === 0) {
-      localStorage.removeItem(getQueueStorageKey(userId));
-    } else {
-      localStorage.setItem(getQueueStorageKey(userId), JSON.stringify(queue));
-    }
-  } catch {
-    // ignore quota errors
-  }
-}
-
 async function apiJson<T>(
   url: string,
   options?: { method?: string; body?: unknown; idempotencyKey?: string }
-): Promise<{ ok: boolean; status: number; data?: T; error?: string; retryAfterSeconds?: number; requiresExpiredConfirm?: boolean }> {
+): Promise<{
+  ok: boolean;
+  status: number;
+  data?: T;
+  error?: string;
+  retryAfterSeconds?: number;
+  requiresExpiredConfirm?: boolean;
+  requiresDuplicateConfirm?: boolean;
+  hasActivePayments?: boolean;
+  currentVersion?: number;
+}> {
   const headers: Record<string, string> = {};
   if (options?.body !== undefined) headers['Content-Type'] = 'application/json';
   if (options?.idempotencyKey) headers['X-Idempotency-Key'] = options.idempotencyKey;
@@ -222,6 +294,9 @@ async function apiJson<T>(
         error: typeof payload.error === 'string' ? payload.error : `Request failed (HTTP ${res.status})`,
         retryAfterSeconds: typeof payload.retryAfterSeconds === 'number' ? payload.retryAfterSeconds : undefined,
         requiresExpiredConfirm: payload.requiresExpiredConfirm === true,
+        requiresDuplicateConfirm: payload.requiresDuplicateConfirm === true,
+        hasActivePayments: payload.hasActivePayments === true,
+        currentVersion: typeof payload.currentVersion === 'number' ? payload.currentVersion : undefined,
       };
     }
     return { ok: true, status: res.status, data: payload as T };
@@ -246,7 +321,32 @@ interface AppContextValue extends WorkspaceState {
   routeParam: string | null;
   setActivePage: (page: PageId, param?: string | null) => void;
 
-  login: (email: string, password: string) => Promise<{ ok: boolean; error?: string; retryAfterSeconds?: number }>;
+  login: (
+    email: string,
+    password: string
+  ) => Promise<{
+    ok: boolean;
+    mfaRequired?: boolean;
+    mfaChallengeToken?: string;
+    error?: string;
+    retryAfterSeconds?: number;
+  }>;
+  verifyMfaLogin: (
+    mfaChallengeToken: string,
+    code: string
+  ) => Promise<{ ok: boolean; error?: string; retryAfterSeconds?: number }>;
+  setupMfa: () => Promise<ActionResult<{ secret: string; otpauthUri: string }>>;
+  enableMfa: (currentPassword: string, code: string) => Promise<ActionResult<{ backupCodes: string[] }>>;
+  disableMfa: (currentPassword: string, code: string) => Promise<ActionResult>;
+  listSessions: () => Promise<ActionResult<ActiveSessionInfo[]>>;
+  revokeSession: (sessionId: string) => Promise<ActionResult<{ signedOut?: boolean }>>;
+  revokeOtherSessions: () => Promise<ActionResult<{ revokedCount: number }>>;
+  rotateEncryptionKey: () => Promise<
+    ActionResult<{ keyId: string; rotatedFieldsCount: number; rotatedUploadsCount: number }>
+  >;
+  resetTeamMfa: (userId: string) => Promise<ActionResult>;
+  logAuditExport: (reportType: string, rowCount: number) => Promise<void>;
+  downloadProtectedFile: (url: string, fallbackName?: string) => Promise<void>;
   signup: (input: {
     name: string;
     companyName: string;
@@ -268,7 +368,9 @@ interface AppContextValue extends WorkspaceState {
   offlineSimMode: boolean;
   setOfflineSimMode: (val: boolean) => void;
   isOffline: boolean;
+  offlineSyncState: OfflineSyncState;
   pendingSyncCount: number;
+  expiredQueueCount: number;
   syncIssues: SyncIssue[];
   syncNow: () => Promise<void>;
   discardQueuedItem: (id: string) => void;
@@ -297,14 +399,57 @@ interface AppContextValue extends WorkspaceState {
   addCustomer: (c: Omit<Customer, 'id' | 'createdAt'>) => Promise<ActionResult<Customer>>;
   updateCustomer: (c: Customer) => Promise<ActionResult<Customer>>;
 
-  addProduct: (p: Omit<Product, 'id'>) => Promise<ActionResult<Product>>;
+  createLocation: (payload: { code: string; name: string; address?: string; isDefault?: boolean }) => Promise<ActionResult<InventoryLocation>>;
+  addProduct: (p: Omit<Product, 'id'> & { locationId?: string }) => Promise<ActionResult<Product>>;
+  updateProduct: (
+    id: string,
+    updates: Partial<Product> & { expectedVersion?: number }
+  ) => Promise<ActionResult<Product>>;
   adjustStock: (
     productId: string,
     delta: number,
     type: 'in' | 'out' | 'adjustment',
     reason: string,
-    allowBackorder?: boolean
+    allowBackorder?: boolean,
+    options?: { locationId?: string; expectedVersion?: number; approveImmediately?: boolean }
+  ) => Promise<ActionResult<{ pendingApproval?: boolean; adjustmentRequest?: StockAdjustmentRequest }>>;
+  decideStockAdjustment: (
+    id: string,
+    decision: 'Approved' | 'Declined',
+    note?: string
   ) => Promise<ActionResult>;
+  transferStock: (
+    productId: string,
+    fromLocationId: string,
+    toLocationId: string,
+    quantity: number,
+    reason?: string
+  ) => Promise<ActionResult>;
+  addSupplier: (s: Omit<Supplier, 'id' | 'active' | 'createdAt'>) => Promise<ActionResult<Supplier>>;
+  updateSupplier: (s: Supplier) => Promise<ActionResult<Supplier>>;
+  createPurchaseOrder: (payload: {
+    supplierId: string;
+    locationId?: string;
+    expectedDate?: string;
+    notes?: string;
+    items: Array<{ productId: string; quantityOrdered: number; unitCost?: number }>;
+  }) => Promise<ActionResult<PurchaseOrder>>;
+  receivePurchaseOrder: (
+    poId: string,
+    payload?: {
+      locationId?: string;
+      notes?: string;
+      items?: Array<{ poItemId: string; quantityReceived: number; unitCost?: number }>;
+    }
+  ) => Promise<ActionResult<{ purchaseOrder: PurchaseOrder; grn: GoodsReceivedNote }>>;
+  createStocktake: (payload: {
+    locationId?: string;
+    applyVariances?: boolean;
+    notes?: string;
+    items: Array<{ productId: string; countedQty: number }>;
+  }) => Promise<ActionResult<Stocktake>>;
+  fetchInventoryValuation: () => Promise<ActionResult<InventoryValuationReport>>;
+  fetchReconciliation: () => Promise<ActionResult<ReconciliationSummary>>;
 
   createDocument: (
     doc: Omit<QuoteInvoice, 'id' | 'number'> & { allowBackorder?: boolean }
@@ -312,6 +457,10 @@ interface AppContextValue extends WorkspaceState {
   updateDocument: (
     docId: string,
     updates: Partial<QuoteInvoice>
+  ) => Promise<ActionResult<QuoteInvoice>>;
+  updateDocumentDelivery: (
+    docId: string,
+    deliveryStatus: DeliveryStatus
   ) => Promise<ActionResult<QuoteInvoice>>;
   sendDocument: (docId: string, allowBackorder?: boolean) => Promise<ActionResult<QuoteInvoice>>;
   convertQuoteToInvoice: (
@@ -322,18 +471,59 @@ interface AppContextValue extends WorkspaceState {
     docId: string,
     amount: number,
     method: PaymentMethod,
-    reference?: string
+    reference?: string,
+    options?: { date?: string; allowDuplicate?: boolean }
   ) => Promise<ActionResult<QuoteInvoice>>;
-  voidDocument: (docId: string, reason: string) => Promise<ActionResult<QuoteInvoice>>;
-  createCreditNote: (
+  reversePayment: (
+    docId: string,
+    paymentId: string,
+    payload: {
+      mode: 'reversal' | 'refund';
+      reason: string;
+      amount?: number;
+      method?: PaymentMethod;
+      reference?: string;
+    }
+  ) => Promise<ActionResult<QuoteInvoice>>;
+  voidDocument: (
     docId: string,
     reason: string,
-    restockItems: boolean
+    options?: {
+      disposition?: VoidDisposition;
+      reversePayments?: boolean;
+      partialReturnLines?: Array<{ lineId: string; quantity: number }>;
+    }
+  ) => Promise<ActionResult<QuoteInvoice>>;
+  createCreditNote: (
+    docId: string,
+    input:
+      | string
+      | {
+          kind?: 'full' | 'partial' | 'line_item';
+          reason: string;
+          restockItems?: boolean;
+          items?: Array<{ sourceLineId: string; quantity: number; restockQty?: number }>;
+          amount?: number;
+          refundMethod?: PaymentMethod;
+          refundReference?: string;
+          refundAmount?: number;
+          refundDate?: string;
+        },
+    legacyRestockItems?: boolean
   ) => Promise<ActionResult<QuoteInvoice>>;
 
-  addExpense: (exp: Omit<Expense, 'id'>) => Promise<ActionResult<Expense>>;
+  addExpense: (exp: Omit<Expense, 'id'> & { submitForApproval?: boolean }) => Promise<ActionResult<Expense>>;
+  approveExpense: (expId: string, decision: 'Approved' | 'Declined', reason?: string) => Promise<ActionResult<Expense>>;
   toggleExpensePaid: (expId: string) => Promise<ActionResult>;
 
+  addStaffMember: (payload: {
+    name: string;
+    role: string;
+    phone?: string;
+    email: string;
+    startDate?: string;
+    leaveBalance?: number;
+  }) => Promise<ActionResult<StaffMember>>;
   toggleClockIn: (staffId: string) => Promise<ActionResult>;
   addLeaveRequest: (req: Omit<LeaveRequest, 'id' | 'status'>) => Promise<ActionResult<LeaveRequest>>;
   decideLeaveRequest: (reqId: string, decision: 'Approved' | 'Declined') => Promise<ActionResult>;
@@ -401,6 +591,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
   const [offlineSimMode, setOfflineSimMode] = useState<boolean>(false);
   const [offlineQueue, setOfflineQueue] = useState<QueuedRequest[]>([]);
+  const [queueLoadedForScope, setQueueLoadedForScope] = useState<string | null>(null);
+  const [expiredQueueCount, setExpiredQueueCount] = useState<number>(0);
+  const [syncInFlight, setSyncInFlight] = useState<boolean>(false);
+  const syncLockRef = useRef<boolean>(false);
+  const wasOfflineRef = useRef<boolean>(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -513,20 +708,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Load persisted per-user offline queue when user logs in
+  // Load persisted encrypted IndexedDB queue scoped strictly to tenantId + userId
   useEffect(() => {
-    if (!user?.id) {
+    if (!user?.id || !user?.tenantId) {
       setOfflineQueue([]);
+      setQueueLoadedForScope(null);
+      setExpiredQueueCount(0);
       return;
     }
-    setOfflineQueue(loadOfflineQueue(user.id));
-  }, [user?.id]);
+    const scope = `${user.tenantId}:${user.id}`;
+    let active = true;
+    void loadEncryptedOfflineQueue(user.tenantId, user.id).then(({ items, expiredCount }) => {
+      if (!active) return;
+      setOfflineQueue(items);
+      setExpiredQueueCount(expiredCount);
+      setQueueLoadedForScope(scope);
+      if (expiredCount > 0) {
+        notify(`${expiredCount} offline queued item(s) expired after 24 hours and were removed.`, 'warning');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [user?.id, user?.tenantId, notify]);
 
-  // Persist offline queue changes
+  // Persist offline queue changes into encrypted IndexedDB
   useEffect(() => {
-    if (!user?.id) return;
-    saveOfflineQueue(user.id, offlineQueue);
-  }, [user?.id, offlineQueue]);
+    if (!user?.id || !user?.tenantId) return;
+    const scope = `${user.tenantId}:${user.id}`;
+    if (queueLoadedForScope !== scope) return;
+    void saveEncryptedOfflineQueue(user.tenantId, user.id, offlineQueue);
+  }, [user?.id, user?.tenantId, offlineQueue, queueLoadedForScope]);
 
   // Boot: load /api/meta + check session
   useEffect(() => {
@@ -554,6 +766,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshWorkspace]);
 
+  const clearAuthenticatedSessionState = useCallback(async () => {
+    await clearAllOfflineQueues();
+    setOfflineQueue([]);
+    setQueueLoadedForScope(null);
+    setExpiredQueueCount(0);
+    setUser(null);
+    setState(EMPTY_WORKSPACE);
+  }, []);
+
   const mutateApi = async <T,>(
     url: string,
     method: string,
@@ -571,6 +792,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         notify(msg, 'error');
         return { ok: false, error: msg };
       }
+      if (!user?.id || !user?.tenantId) {
+        return { ok: false, error: 'Authentication required to queue offline actions.' };
+      }
+      const fingerprint = computeOperationFingerprint(method, url, body);
+      const alreadyQueued = offlineQueue.some(
+        (item) => item.fingerprint === fingerprint && (item.status === 'pending' || item.status === 'retrying')
+      );
+      if (alreadyQueued) {
+        const msg = 'This exact action is already saved in your encrypted offline queue.';
+        notify(msg, 'warning');
+        return { ok: false, error: msg };
+      }
+
+      const now = Date.now();
       const queued: QueuedRequest = {
         id: makeUuid(),
         label: options?.offlineLabel || `${method} ${url}`,
@@ -578,9 +813,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method,
         body,
         idempotencyKey: idemKey,
+        fingerprint,
+        createdAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + OFFLINE_QUEUE_TTL_MS).toISOString(),
+        attempts: 0,
+        status: 'pending',
       };
       setOfflineQueue((q) => [...q, queued]);
-      notify('Saved to offline queue — press Sync Now when back online.', 'info');
+      notify('Saved to encrypted offline queue — syncs when online.', 'info');
       return { ok: false, error: 'Offline: queued for sync.' };
     }
 
@@ -589,14 +829,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const errMsg = res.error || 'Action denied or failed.';
       notify(errMsg, 'error');
       if (res.status === 401) {
-        setUser(null);
-        setState(EMPTY_WORKSPACE);
+        void clearAuthenticatedSessionState();
       }
       return {
         ok: false,
         error: errMsg,
         status: res.status,
         requiresExpiredConfirm: res.requiresExpiredConfirm,
+        requiresDuplicateConfirm: res.requiresDuplicateConfirm,
+        hasActivePayments: res.hasActivePayments,
+        currentVersion: res.currentVersion,
       };
     }
 
@@ -612,57 +854,114 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return { ok: true, data: res.data as T, warnings };
   };
 
-  const syncNow = async () => {
+  const syncNow = useCallback(async () => {
+    if (syncLockRef.current) return;
     if (isOffline) {
-      notify('Still offline — queued changes remain safely saved in your browser.', 'warning');
+      notify('Still offline — queued changes remain encrypted in your browser.', 'warning');
       return;
     }
 
-    let remaining = [...offlineQueue];
-    let syncedCount = 0;
-
-    while (remaining.length > 0) {
-      const head = remaining[0]!;
-      const res = await apiJson(head.url, {
-        method: head.method,
-        body: head.body,
-        idempotencyKey: head.idempotencyKey,
+    syncLockRef.current = true;
+    setSyncInFlight(true);
+    try {
+      const nowMs = Date.now();
+      const activeItems = offlineQueue.filter((item) => {
+        const expMs = Date.parse(item.expiresAt);
+        return !Number.isFinite(expMs) || expMs > nowMs;
       });
-      if (!res.ok) {
-        remaining[0] = { ...head, error: res.error || 'Server rejected this queued change.' };
-        setOfflineQueue(remaining);
-        notify(`Sync paused on "${head.label}": ${remaining[0].error}`, 'error');
-        await refreshWorkspace();
-        return;
+      if (activeItems.length !== offlineQueue.length) {
+        const dropped = offlineQueue.length - activeItems.length;
+        notify(`${dropped} expired offline queue entry removed (older than 24 hours).`, 'warning');
       }
-      remaining = remaining.slice(1);
-      syncedCount += 1;
-    }
 
-    setOfflineQueue([]);
-    await refreshWorkspace();
-    notify(
-      syncedCount > 0 ? `Synced ${syncedCount} queued change(s) cleanly.` : 'Workspace synced with server.',
-      'success'
-    );
-  };
+      let remaining = [...activeItems];
+      let syncedCount = 0;
+
+      while (remaining.length > 0) {
+        const head = remaining[0]!;
+        const res = await apiJson(head.url, {
+          method: head.method,
+          body: head.body,
+          idempotencyKey: head.idempotencyKey,
+        });
+        if (!res.ok) {
+          if (res.status === 401) {
+            await clearAuthenticatedSessionState();
+            notify('Session expired during offline sync. Please sign in again.', 'error');
+            return;
+          }
+          const isConflictOrValidation = res.status === 409 || res.status === 400 || res.status === 403 || res.status === 404;
+          const nextStatus: OfflineItemStatus = isConflictOrValidation ? 'conflict' : 'retrying';
+          remaining[0] = {
+            ...head,
+            attempts: (head.attempts || 0) + 1,
+            lastAttemptAt: new Date().toISOString(),
+            status: nextStatus,
+            error: res.error || 'Server rejected this queued change.',
+          };
+          setOfflineQueue(remaining);
+          notify(
+            isConflictOrValidation
+              ? `Conflict on "${head.label}": ${remaining[0].error}`
+              : `Sync paused on "${head.label}" (will retry): ${remaining[0].error}`,
+            'error'
+          );
+          await refreshWorkspace();
+          return;
+        }
+        remaining = remaining.slice(1);
+        syncedCount += 1;
+      }
+
+      setOfflineQueue([]);
+      await refreshWorkspace();
+      notify(
+        syncedCount > 0 ? `Synced ${syncedCount} queued change(s) cleanly.` : 'Workspace synced with server.',
+        'success'
+      );
+    } finally {
+      syncLockRef.current = false;
+      setSyncInFlight(false);
+    }
+  }, [isOffline, offlineQueue, notify, refreshWorkspace, clearAuthenticatedSessionState]);
+
+  // Automatically recover pending (non-conflict) offline items when connection returns
+  useEffect(() => {
+    const cameBackOnline = wasOfflineRef.current && !isOffline;
+    wasOfflineRef.current = isOffline;
+    if (!cameBackOnline || !user?.id || offlineQueue.length === 0) return;
+    const hasHardConflict = offlineQueue.some((item) => item.status === 'conflict' || item.status === 'failed');
+    if (!hasHardConflict) {
+      void syncNow();
+    }
+  }, [isOffline, user?.id, offlineQueue, syncNow]);
 
   const discardQueuedItem = (id: string) => {
     setOfflineQueue((prev) => prev.filter((item) => item.id !== id));
-    notify('Removed failed item from offline queue.', 'info');
+    notify('Removed item from encrypted offline queue.', 'info');
   };
 
   const login = async (email: string, password: string) => {
-    const res = await apiJson<{ user: AuthUser }>('/api/auth/login', {
+    const res = await apiJson<{ user?: AuthUser; mfaRequired?: boolean; mfaChallengeToken?: string }>('/api/auth/login', {
       method: 'POST',
       body: { email, password },
     });
-    if (!res.ok || !res.data?.user) {
+    if (!res.ok) {
       return {
         ok: false,
         error: res.error || 'Unable to sign in.',
         retryAfterSeconds: res.retryAfterSeconds,
       };
+    }
+    if (res.data?.mfaRequired && res.data.mfaChallengeToken) {
+      return {
+        ok: false,
+        mfaRequired: true,
+        mfaChallengeToken: res.data.mfaChallengeToken,
+      };
+    }
+    if (!res.data?.user) {
+      return { ok: false, error: 'Unable to sign in.' };
     }
     setUser(res.data.user);
     const ws = await refreshWorkspace();
@@ -670,6 +969,198 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: ws.error || 'Signed in, but could not load workspace.' };
     }
     return { ok: true };
+  };
+
+  const verifyMfaLogin = async (mfaChallengeToken: string, code: string) => {
+    const res = await apiJson<{ user: AuthUser }>('/api/auth/mfa/verify-login', {
+      method: 'POST',
+      body: { mfaChallengeToken, code },
+    });
+    if (!res.ok || !res.data?.user) {
+      return {
+        ok: false,
+        error: res.error || 'Invalid authenticator or recovery code.',
+        retryAfterSeconds: res.retryAfterSeconds,
+      };
+    }
+    setUser(res.data.user);
+    const ws = await refreshWorkspace();
+    if (!ws.ok) {
+      return { ok: false, error: ws.error || 'Verified MFA, but could not load workspace.' };
+    }
+    return { ok: true };
+  };
+
+  const setupMfa = async (): Promise<ActionResult<{ secret: string; otpauthUri: string }>> => {
+    const res = await apiJson<{ secret: string; otpauthUri: string }>('/api/auth/mfa/setup', {
+      method: 'POST',
+      body: {},
+    });
+    if (!res.ok || !res.data) {
+      const err = res.error || 'Could not initiate authenticator setup.';
+      notify(err, 'error');
+      return { ok: false, error: err };
+    }
+    return { ok: true, data: res.data };
+  };
+
+  const enableMfa = async (
+    currentPassword: string,
+    code: string
+  ): Promise<ActionResult<{ backupCodes: string[] }>> => {
+    const res = await apiJson<{ ok: boolean; user: AuthUser; backupCodes: string[] }>('/api/auth/mfa/enable', {
+      method: 'POST',
+      body: { currentPassword, code },
+    });
+    if (!res.ok || !res.data) {
+      const err = res.error || 'Could not enable two-factor authentication.';
+      notify(err, 'error');
+      return { ok: false, error: err };
+    }
+    setUser(res.data.user);
+    await refreshWorkspace();
+    notify('Two-factor authentication enabled.', 'success');
+    return { ok: true, data: { backupCodes: res.data.backupCodes || [] } };
+  };
+
+  const disableMfa = async (currentPassword: string, code: string): Promise<ActionResult> => {
+    const res = await apiJson<{ ok: boolean; user: AuthUser }>('/api/auth/mfa/disable', {
+      method: 'POST',
+      body: { currentPassword, code },
+    });
+    if (!res.ok || !res.data) {
+      const err = res.error || 'Could not disable two-factor authentication.';
+      notify(err, 'error');
+      return { ok: false, error: err };
+    }
+    setUser(res.data.user);
+    await refreshWorkspace();
+    notify('Two-factor authentication disabled.', 'info');
+    return { ok: true, data: undefined };
+  };
+
+  const listSessions = async (): Promise<ActionResult<ActiveSessionInfo[]>> => {
+    const res = await apiJson<{ sessions: ActiveSessionInfo[] }>('/api/auth/sessions');
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.error || 'Could not load active sessions.' };
+    }
+    return { ok: true, data: res.data.sessions || [] };
+  };
+
+  const revokeSession = async (sessionId: string): Promise<ActionResult<{ signedOut?: boolean }>> => {
+    const res = await apiJson<{ ok: boolean; signedOut?: boolean }>(
+      `/api/auth/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' }
+    );
+    if (!res.ok) {
+      const err = res.error || 'Could not revoke session.';
+      notify(err, 'error');
+      return { ok: false, error: err };
+    }
+    if (res.data?.signedOut) {
+      await clearAuthenticatedSessionState();
+      setActivePage('dashboard');
+      notify('Current session revoked.', 'info');
+      return { ok: true, data: { signedOut: true } };
+    }
+    notify('Session revoked cleanly.', 'success');
+    return { ok: true, data: { signedOut: false } };
+  };
+
+  const revokeOtherSessions = async (): Promise<ActionResult<{ revokedCount: number }>> => {
+    const res = await apiJson<{ ok: boolean; revokedCount: number }>('/api/auth/sessions/revoke-others', {
+      method: 'POST',
+      body: {},
+    });
+    if (!res.ok || !res.data) {
+      const err = res.error || 'Could not revoke other sessions.';
+      notify(err, 'error');
+      return { ok: false, error: err };
+    }
+    notify(`Signed out ${res.data.revokedCount} other session(s).`, 'success');
+    return { ok: true, data: { revokedCount: res.data.revokedCount } };
+  };
+
+  const rotateEncryptionKey = async (): Promise<
+    ActionResult<{ keyId: string; rotatedFieldsCount: number; rotatedUploadsCount: number }>
+  > => {
+    const res = await apiJson<{
+      ok: boolean;
+      keyId: string;
+      rotatedFieldsCount: number;
+      rotatedUploadsCount: number;
+    }>('/api/admin/rotate-encryption-key', {
+      method: 'POST',
+      body: {},
+    });
+    if (!res.ok || !res.data) {
+      const err = res.error || 'Could not rotate encryption key.';
+      notify(err, 'error');
+      return { ok: false, error: err };
+    }
+    const metaRes = await apiJson<ServerMeta>('/api/meta');
+    if (metaRes.ok && metaRes.data) setMeta(metaRes.data);
+    await refreshWorkspace();
+    notify(`Workspace data re-encrypted under key "${res.data.keyId}".`, 'success');
+    return {
+      ok: true,
+      data: {
+        keyId: res.data.keyId,
+        rotatedFieldsCount: res.data.rotatedFieldsCount || 0,
+        rotatedUploadsCount: res.data.rotatedUploadsCount || 0,
+      },
+    };
+  };
+
+  const resetTeamMfa = async (userId: string): Promise<ActionResult> => {
+    const res = await mutateApi(`/api/team/${encodeURIComponent(userId)}/reset-mfa`, 'POST', {}, {
+      successMsg: 'Team member authenticator reset and active sessions revoked.',
+      queueable: false,
+    });
+    return res.ok ? { ok: true, data: undefined } : res;
+  };
+
+  const logAuditExport = async (reportType: string, rowCount: number) => {
+    await apiJson('/api/audit-events/export', {
+      method: 'POST',
+      body: { reportType, rowCount },
+    });
+    void refreshWorkspace();
+  };
+
+  const downloadProtectedFile = async (url: string, fallbackName = 'download') => {
+    try {
+      const res = await fetch(url, { credentials: 'include' });
+      if (!res.ok) {
+        let errMsg = `Download failed (HTTP ${res.status})`;
+        try {
+          const body = (await res.json()) as { error?: string };
+          if (typeof body.error === 'string') errMsg = body.error;
+        } catch {
+          // ignore non-json error response
+        }
+        if (res.status === 401) {
+          await clearAuthenticatedSessionState();
+        }
+        notify(errMsg, 'error');
+        return;
+      }
+
+      const disposition = res.headers.get('content-disposition') || '';
+      const fileMatch = /filename="?([^";\r\n]+)"?/i.exec(disposition);
+      const fileName = fileMatch?.[1] || fallbackName;
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    } catch {
+      notify('Unable to download file due to a network error.', 'error');
+    }
   };
 
   const signup = async (input: {
@@ -757,11 +1248,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const logout = async () => {
     const uid = user?.id;
+    const tid = user?.tenantId;
     await apiJson('/api/auth/logout', { method: 'POST' });
-    if (uid) saveOfflineQueue(uid, []);
-    setOfflineQueue([]);
-    setUser(null);
-    setState(EMPTY_WORKSPACE);
+    if (tid && uid) {
+      await clearOfflineQueueForIdentity(tid, uid);
+    }
+    await clearAuthenticatedSessionState();
     setWorkspaceError(null);
     setActivePage('dashboard');
   };
@@ -836,11 +1328,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return { ok: true, data: res.data.customer, warnings: res.warnings };
   };
 
-  const addProduct = async (p: Omit<Product, 'id'>): Promise<ActionResult<Product>> => {
+  const createLocation = async (payload: {
+    code: string;
+    name: string;
+    address?: string;
+    isDefault?: boolean;
+  }): Promise<ActionResult<InventoryLocation>> => {
+    const res = await mutateApi<{ location: InventoryLocation }>('/api/locations', 'POST', payload, {
+      successMsg: `Warehouse location "${payload.name}" added.`,
+      offlineLabel: `Add location: ${payload.code}`,
+    });
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.location };
+  };
+
+  const addProduct = async (p: Omit<Product, 'id'> & { locationId?: string }): Promise<ActionResult<Product>> => {
     const res = await mutateApi<{ product: Product }>('/api/products', 'POST', p, {
       successMsg: `Product ${p.name} added.`,
       offlineLabel: `Add product: ${p.name}`,
     });
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.product };
+  };
+
+  const updateProduct = async (
+    id: string,
+    updates: Partial<Product> & { expectedVersion?: number }
+  ): Promise<ActionResult<Product>> => {
+    const res = await mutateApi<{ product: Product }>(
+      `/api/products/${encodeURIComponent(id)}`,
+      'PUT',
+      updates,
+      {
+        successMsg: 'Product details updated.',
+        offlineLabel: `Update product: ${updates.name || id}`,
+      }
+    );
     if (!res.ok) return res;
     return { ok: true, data: res.data.product };
   };
@@ -850,19 +1373,158 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     delta: number,
     type: 'in' | 'out' | 'adjustment',
     reason: string,
-    allowBackorder?: boolean
-  ): Promise<ActionResult> => {
-    const res = await mutateApi(
+    allowBackorder?: boolean,
+    options?: { locationId?: string; expectedVersion?: number; approveImmediately?: boolean }
+  ): Promise<ActionResult<{ pendingApproval?: boolean; adjustmentRequest?: StockAdjustmentRequest }>> => {
+    const res = await mutateApi<{ pendingApproval?: boolean; adjustmentRequest?: StockAdjustmentRequest }>(
       `/api/products/${encodeURIComponent(productId)}/adjust`,
       'POST',
-      { delta, type, reason, allowBackorder },
       {
-        successMsg: 'Stock level updated.',
+        delta,
+        type,
+        reason,
+        allowBackorder,
+        locationId: options?.locationId,
+        expectedVersion: options?.expectedVersion,
+        approveImmediately: options?.approveImmediately,
+      },
+      {
         offlineLabel: `Stock adjustment (${delta >= 0 ? `+${delta}` : delta})`,
+      }
+    );
+    if (!res.ok) return res;
+    if (res.data.pendingApproval) {
+      notify('Material stock adjustment submitted to Owner Approval Queue.', 'warning');
+    } else {
+      notify('Stock level updated.', 'success');
+    }
+    return { ok: true, data: res.data };
+  };
+
+  const decideStockAdjustment = async (
+    id: string,
+    decision: 'Approved' | 'Declined',
+    note?: string
+  ): Promise<ActionResult> => {
+    const res = await mutateApi(
+      `/api/stock-adjustments/${encodeURIComponent(id)}/decide`,
+      'POST',
+      { decision, note },
+      {
+        successMsg: `Stock adjustment ${decision.toLowerCase()}.`,
+        queueable: false,
       }
     );
     return res.ok ? { ok: true, data: undefined } : res;
   };
+
+  const transferStock = async (
+    productId: string,
+    fromLocationId: string,
+    toLocationId: string,
+    quantity: number,
+    reason?: string
+  ): Promise<ActionResult> => {
+    const res = await mutateApi(
+      `/api/products/${encodeURIComponent(productId)}/transfer`,
+      'POST',
+      { fromLocationId, toLocationId, quantity, reason },
+      {
+        successMsg: `Transferred ${quantity} unit(s) cleanly.`,
+        offlineLabel: `Transfer ${quantity} unit(s)`,
+      }
+    );
+    return res.ok ? { ok: true, data: undefined } : res;
+  };
+
+  const addSupplier = async (s: Omit<Supplier, 'id' | 'active' | 'createdAt'>): Promise<ActionResult<Supplier>> => {
+    const res = await mutateApi<{ supplier: Supplier }>('/api/suppliers', 'POST', s, {
+      successMsg: `Supplier ${s.name} added.`,
+      offlineLabel: `Add supplier: ${s.name}`,
+    });
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.supplier };
+  };
+
+  const updateSupplier = async (s: Supplier): Promise<ActionResult<Supplier>> => {
+    const res = await mutateApi<{ supplier: Supplier }>(
+      `/api/suppliers/${encodeURIComponent(s.id)}`,
+      'PUT',
+      s,
+      {
+        successMsg: `Updated supplier ${s.name}.`,
+        offlineLabel: `Update supplier: ${s.name}`,
+      }
+    );
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.supplier };
+  };
+
+  const createPurchaseOrder = async (payload: {
+    supplierId: string;
+    locationId?: string;
+    expectedDate?: string;
+    notes?: string;
+    items: Array<{ productId: string; quantityOrdered: number; unitCost?: number }>;
+  }): Promise<ActionResult<PurchaseOrder>> => {
+    const res = await mutateApi<{ purchaseOrder: PurchaseOrder }>('/api/purchase-orders', 'POST', payload, {
+      successMsg: 'Purchase Order issued.',
+      offlineLabel: 'Create Purchase Order',
+    });
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.purchaseOrder };
+  };
+
+  const receivePurchaseOrder = async (
+    poId: string,
+    payload?: {
+      locationId?: string;
+      notes?: string;
+      items?: Array<{ poItemId: string; quantityReceived: number; unitCost?: number }>;
+    }
+  ): Promise<ActionResult<{ purchaseOrder: PurchaseOrder; grn: GoodsReceivedNote }>> => {
+    const res = await mutateApi<{ purchaseOrder: PurchaseOrder; grn: GoodsReceivedNote }>(
+      `/api/purchase-orders/${encodeURIComponent(poId)}/receive`,
+      'POST',
+      payload || {},
+      {
+        successMsg: 'Goods Received Note posted and stock cost updated.',
+        queueable: false,
+      }
+    );
+    if (!res.ok) return res;
+    return { ok: true, data: res.data };
+  };
+
+  const createStocktake = async (payload: {
+    locationId?: string;
+    applyVariances?: boolean;
+    notes?: string;
+    items: Array<{ productId: string; countedQty: number }>;
+  }): Promise<ActionResult<Stocktake>> => {
+    const res = await mutateApi<{ stocktake: Stocktake }>('/api/stocktakes', 'POST', payload, {
+      successMsg: payload.applyVariances !== false ? 'Stocktake posted and variances applied.' : 'Stocktake saved.',
+      queueable: false,
+    });
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.stocktake };
+  };
+
+  const fetchInventoryValuation = useCallback(async (): Promise<ActionResult<InventoryValuationReport>> => {
+    const res = await apiJson<InventoryValuationReport>('/api/inventory/valuation');
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.error || 'Could not load inventory valuation.', status: res.status };
+    }
+    return { ok: true, data: res.data };
+  }, []);
+
+  const fetchReconciliation = useCallback(async (): Promise<ActionResult<ReconciliationSummary>> => {
+    const res = await apiJson<ReconciliationSummary>('/api/reconciliation');
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.error || 'Could not load reconciliation ledger.', status: res.status };
+    }
+    return { ok: true, data: res.data };
+  }, []);
 
   const createDocument = async (
     doc: Omit<QuoteInvoice, 'id' | 'number'> & { allowBackorder?: boolean }
@@ -886,6 +1548,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       {
         successMsg: 'Draft updated.',
         offlineLabel: 'Update draft document',
+      }
+    );
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.document };
+  };
+
+  const updateDocumentDelivery = async (
+    docId: string,
+    deliveryStatus: DeliveryStatus
+  ): Promise<ActionResult<QuoteInvoice>> => {
+    const res = await mutateApi<{ document: QuoteInvoice }>(
+      `/api/documents/${encodeURIComponent(docId)}/delivery`,
+      'PATCH',
+      { deliveryStatus },
+      {
+        successMsg: `Delivery status updated to "${deliveryStatus}".`,
+        queueable: false,
       }
     );
     if (!res.ok) return res;
@@ -927,12 +1606,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     docId: string,
     amount: number,
     method: PaymentMethod,
-    reference?: string
+    reference?: string,
+    options?: { date?: string; allowDuplicate?: boolean }
   ): Promise<ActionResult<QuoteInvoice>> => {
     const res = await mutateApi<{ document: QuoteInvoice }>(
       `/api/documents/${encodeURIComponent(docId)}/pay`,
       'POST',
-      { amount, method, reference },
+      {
+        amount,
+        method,
+        reference,
+        date: options?.date,
+        allowDuplicate: options?.allowDuplicate,
+      },
       {
         successMsg: `Payment of R ${amount.toFixed(2)} recorded via ${method}.`,
         offlineLabel: `Payment via ${method}`,
@@ -942,11 +1628,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return { ok: true, data: res.data.document };
   };
 
-  const voidDocument = async (docId: string, reason: string): Promise<ActionResult<QuoteInvoice>> => {
+  const reversePayment = async (
+    docId: string,
+    paymentId: string,
+    payload: {
+      mode: 'reversal' | 'refund';
+      reason: string;
+      amount?: number;
+      method?: PaymentMethod;
+      reference?: string;
+    }
+  ): Promise<ActionResult<QuoteInvoice>> => {
+    const res = await mutateApi<{ document: QuoteInvoice }>(
+      `/api/documents/${encodeURIComponent(docId)}/payments/${encodeURIComponent(paymentId)}/reverse`,
+      'POST',
+      payload,
+      {
+        successMsg: payload.mode === 'refund' ? 'Payment refund recorded.' : 'Payment reversed.',
+        queueable: false,
+      }
+    );
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.document };
+  };
+
+  const voidDocument = async (
+    docId: string,
+    reason: string,
+    options?: {
+      disposition?: VoidDisposition;
+      reversePayments?: boolean;
+      partialReturnLines?: Array<{ lineId: string; quantity: number }>;
+    }
+  ): Promise<ActionResult<QuoteInvoice>> => {
     const res = await mutateApi<{ document: QuoteInvoice }>(
       `/api/documents/${encodeURIComponent(docId)}/void`,
       'POST',
-      { reason },
+      {
+        reason,
+        disposition: options?.disposition || 'cancelled',
+        reversePayments: options?.reversePayments,
+        partialReturnLines: options?.partialReturnLines,
+      },
       {
         successMsg: 'Document voided and number preserved in audit ledger.',
         offlineLabel: 'Void document',
@@ -958,13 +1681,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const createCreditNote = async (
     docId: string,
-    reason: string,
-    restockItems: boolean
+    input:
+      | string
+      | {
+          kind?: 'full' | 'partial' | 'line_item';
+          reason: string;
+          restockItems?: boolean;
+          items?: Array<{ sourceLineId: string; quantity: number; restockQty?: number }>;
+          amount?: number;
+          refundMethod?: PaymentMethod;
+          refundReference?: string;
+          refundAmount?: number;
+          refundDate?: string;
+        },
+    legacyRestockItems?: boolean
   ): Promise<ActionResult<QuoteInvoice>> => {
+    const body =
+      typeof input === 'string'
+        ? { kind: 'full', reason: input, restockItems: Boolean(legacyRestockItems) }
+        : input;
     const res = await mutateApi<{ creditNote: QuoteInvoice }>(
       `/api/documents/${encodeURIComponent(docId)}/credit-note`,
       'POST',
-      { reason, restockItems },
+      body,
       {
         successMsg: 'Credit note issued.',
         offlineLabel: 'Issue credit note',
@@ -974,11 +1713,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return { ok: true, data: res.data.creditNote };
   };
 
-  const addExpense = async (exp: Omit<Expense, 'id'>): Promise<ActionResult<Expense>> => {
+  const addExpense = async (exp: Omit<Expense, 'id'> & { submitForApproval?: boolean }): Promise<ActionResult<Expense>> => {
     const res = await mutateApi<{ expense: Expense }>('/api/expenses', 'POST', exp, {
       successMsg: `Expense (${exp.category}) recorded.`,
       offlineLabel: `Add expense: ${exp.supplier}`,
     });
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.expense };
+  };
+
+  const approveExpense = async (
+    expId: string,
+    decision: 'Approved' | 'Declined',
+    reason?: string
+  ): Promise<ActionResult<Expense>> => {
+    const res = await mutateApi<{ expense: Expense }>(
+      `/api/expenses/${encodeURIComponent(expId)}/approve`,
+      'PATCH',
+      { decision, reason },
+      {
+        successMsg: `Expense ${decision.toLowerCase()}.`,
+        queueable: false,
+      }
+    );
     if (!res.ok) return res;
     return { ok: true, data: res.data.expense };
   };
@@ -989,6 +1746,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       offlineLabel: 'Toggle expense paid status',
     });
     return res.ok ? { ok: true, data: undefined } : res;
+  };
+
+  const addStaffMember = async (payload: {
+    name: string;
+    role: string;
+    phone?: string;
+    email: string;
+    startDate?: string;
+    leaveBalance?: number;
+  }): Promise<ActionResult<StaffMember>> => {
+    const res = await mutateApi<{ staff: StaffMember }>('/api/staff', 'POST', payload, {
+      successMsg: `Staff profile created for ${payload.name}.`,
+      queueable: false,
+    });
+    if (!res.ok) return res;
+    return { ok: true, data: res.data.staff };
   };
 
   const toggleClockIn = async (staffId: string): Promise<ActionResult> => {
@@ -1179,10 +1952,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: res.error || 'Unable to process deletion request.' };
     }
     if (res.data.signedOut) {
-      if (user?.id) saveOfflineQueue(user.id, []);
-      setOfflineQueue([]);
-      setUser(null);
-      setState(EMPTY_WORKSPACE);
+      if (user?.tenantId && user?.id) {
+        await clearOfflineQueueForIdentity(user.tenantId, user.id);
+      }
+      await clearAuthenticatedSessionState();
       setActivePage('dashboard');
       return { ok: true, executed: true, signedOut: true };
     }
@@ -1204,7 +1977,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const syncIssues: SyncIssue[] = offlineQueue
     .filter((q) => Boolean(q.error))
-    .map((q) => ({ id: q.id, label: q.label, error: q.error! }));
+    .map((q) => ({
+      id: q.id,
+      label: q.label,
+      error: q.error!,
+      status: q.status,
+      attempts: q.attempts,
+    }));
+
+  const offlineSyncState: OfflineSyncState = syncInFlight
+    ? 'syncing'
+    : syncIssues.some((i) => i.status === 'conflict' || i.status === 'failed')
+    ? 'attention'
+    : isOffline
+    ? 'offline'
+    : offlineQueue.length > 0
+    ? 'queued'
+    : 'online';
 
   return (
     <AppContext.Provider
@@ -1220,6 +2009,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         routeParam,
         setActivePage,
         login,
+        verifyMfaLogin,
+        setupMfa,
+        enableMfa,
+        disableMfa,
+        listSessions,
+        revokeSession,
+        revokeOtherSessions,
+        rotateEncryptionKey,
+        resetTeamMfa,
+        logAuditExport,
+        downloadProtectedFile,
         signup,
         forgotPassword,
         resetPassword,
@@ -1230,7 +2030,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         offlineSimMode,
         setOfflineSimMode,
         isOffline,
+        offlineSyncState,
         pendingSyncCount: offlineQueue.length,
+        expiredQueueCount,
         syncIssues,
         syncNow,
         discardQueuedItem,
@@ -1247,17 +2049,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         uploadFile,
         addCustomer,
         updateCustomer,
+        createLocation,
         addProduct,
+        updateProduct,
         adjustStock,
+        decideStockAdjustment,
+        transferStock,
+        addSupplier,
+        updateSupplier,
+        createPurchaseOrder,
+        receivePurchaseOrder,
+        createStocktake,
+        fetchInventoryValuation,
+        fetchReconciliation,
         createDocument,
         updateDocument,
+        updateDocumentDelivery,
         sendDocument,
         convertQuoteToInvoice,
         recordPayment,
+        reversePayment,
         voidDocument,
         createCreditNote,
         addExpense,
+        approveExpense,
         toggleExpensePaid,
+        addStaffMember,
         toggleClockIn,
         addLeaveRequest,
         decideLeaveRequest,

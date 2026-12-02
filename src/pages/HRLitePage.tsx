@@ -7,7 +7,8 @@ import { HRDocType, HRReminder } from '../types';
 import { formatDisplayDate } from '../utils/format';
 
 export function HRLitePage() {
-  const { staff, hrDocs, hrReminders, isOwner, uploadFile, addHRDocument, toggleHRReminder } = useApp();
+  const { staff, hrDocs, hrReminders, isOwner, uploadFile, addHRDocument, toggleHRReminder, downloadProtectedFile } =
+    useApp();
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [staffId, setStaffId] = useState(staff[0]?.id || '');
@@ -158,13 +159,13 @@ export function HRLitePage() {
                     </div>
                   </div>
                   {doc.fileDataUrl ? (
-                    <a
-                      href={doc.fileDataUrl}
-                      download={doc.fileName}
+                    <button
+                      type="button"
+                      onClick={() => void downloadProtectedFile(doc.fileDataUrl!, doc.fileName)}
                       className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-stone-300 bg-white text-[#231F1B] hover:bg-stone-50 shrink-0"
                     >
                       <Download className="w-4 h-4" aria-hidden="true" /> Download
-                    </a>
+                    </button>
                   ) : (
                     <span className="text-xs text-stone-600 shrink-0">Reference record only</span>
                   )}

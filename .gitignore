@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+
+# Runtime persistence, backups & uploads (never commit customer or tenant data)
+.data/
+
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
+# Logs & OS artefacts
+*.log
+npm-debug.log*
+.DS_Store

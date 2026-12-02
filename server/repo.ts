@@ -2,113 +2,78 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
-  decryptBufferIfNeeded,
-  encryptBufferIfEnabled,
+  DecryptionError,
+  SESSION_ABSOLUTE_TTL_SECONDS,
+  SESSION_IDLE_TTL_SECONDS,
+  decryptSensitiveValue,
+  decryptStoreSnapshotIfNeeded,
   encryptSensitiveValue,
+  encryptStoreSnapshotIfEnabled,
+  getEncryptionStatus,
   hashOneTimeToken,
   hashPasswordSync,
+  needsSensitiveValueRotation,
+  redactSensitiveText,
 } from './security.ts';
+import { objectStorage } from './storage.ts';
 import { getTodayISO, nowSASTTime, offsetDateISO } from '../shared/dates.ts';
 import { mailer } from './mailer.ts';
 import type {
+  ActiveSessionInfo,
   AuditLogEntry,
   BusinessSettings,
+  Customer,
   DataDeletionRequest,
   EmailMessage,
   Expense,
+  GoodsReceivedNote,
   HRDocument,
   HRReminder,
+  InventoryLocation,
   LeaveRequest,
   Product,
+  PurchaseOrder,
   QuoteInvoice,
   StaffMember,
+  StockAdjustmentRequest,
   StockMovement,
+  Stocktake,
+  Supplier,
   TeamAccessUser,
   TimeEntry,
   UploadPurpose,
   UserConsentRecord,
   UserRole,
 } from '../src/types/index.ts';
+import type {
+  AppRepository,
+  DatabaseSchema,
+  IdempotencyRecord,
+  OneTimeTokenRecord,
+  PaginatedResult,
+  PaginationQuery,
+  PlatformDeletionQueueItem,
+  RotateEncryptionResult,
+  SessionRecord,
+  StoredUploadRecord,
+  StoredUserRecord,
+  TenantWorkspace,
+} from './repo-contract.ts';
 
-export interface StoredUserRecord {
-  id: string;
-  tenantId: string;
-  name: string;
-  email: string;
-  passwordHash: string;
-  role: UserRole;
-  title: string;
-  phone: string;
-  active: boolean;
-  mustChangePassword?: boolean;
-  emailVerified: boolean;
-  tokenVersion: number;
-  consent?: UserConsentRecord;
-}
-
-export interface StoredUploadRecord {
-  id: string;
-  tenantId: string;
-  uploadedByUserId: string;
-  purpose: UploadPurpose;
-  mimeType: string;
-  originalName: string;
-  diskFileName: string;
-  sizeBytes: number;
-  encrypted?: boolean;
-  createdAt: string;
-}
-
-export interface PlatformDeletionQueueItem extends DataDeletionRequest {
-  tenantId: string;
-  companyName: string;
-}
-
-export interface IdempotencyRecord {
-  key: string;
-  tenantId: string;
-  method: string;
-  path: string;
-  statusCode: number;
-  body: unknown;
-  createdAt: number;
-}
-
-export interface OneTimeTokenRecord {
-  tokenHash: string;
-  userId: string;
-  expiresAt: number;
-}
-
-export interface TenantWorkspace {
-  tenantId: string;
-  products: Product[];
-  stockMovements: StockMovement[];
-  customers: import('../src/types/index.ts').Customer[];
-  documents: QuoteInvoice[];
-  expenses: Expense[];
-  staff: StaffMember[];
-  timeEntries: TimeEntry[];
-  leaveRequests: LeaveRequest[];
-  hrDocs: HRDocument[];
-  hrReminders: HRReminder[];
-  emailMessages: EmailMessage[];
-  settings: BusinessSettings;
-  teamAccess: TeamAccessUser[];
-  deletionRequests?: DataDeletionRequest[];
-  auditLog?: AuditLogEntry[];
-  lastSynced: string;
-}
-
-export interface DatabaseSchema {
-  users: StoredUserRecord[];
-  tenants: Record<string, TenantWorkspace>;
-  uploads: Record<string, StoredUploadRecord>;
-  deletionRequests: PlatformDeletionQueueItem[];
-  idempotency: Record<string, IdempotencyRecord>;
-  resetTokens: Record<string, OneTimeTokenRecord>;
-  verificationTokens: Record<string, OneTimeTokenRecord>;
-}
+export type {
+  AppRepository,
+  DatabaseSchema,
+  IdempotencyRecord,
+  OneTimeTokenRecord,
+  PaginatedResult,
+  PaginationQuery,
+  PlatformDeletionQueueItem,
+  RotateEncryptionResult,
+  SessionRecord,
+  StoredUploadRecord,
+  StoredUserRecord,
+  TenantWorkspace,
+};
 
 export interface Repository {
   getUploadQuotaBytes(): number;
@@ -157,25 +122,42 @@ export function createExampleTradersWorkspace(tenantId = 'tenant-example-traders
   const today = getTodayISO();
   return {
     tenantId,
+    locations: [
+      {
+        id: 'loc-main',
+        code: 'MAIN',
+        name: 'Main Warehouse (Hatfield)',
+        address: '428 Pretorius Street, Hatfield, Pretoria, 0083',
+        isDefault: true,
+      },
+    ],
     products: [
-      { id: 'prd-1', sku: 'SKU-0001', barcode: '6009880123018', name: 'EcoFlow 1024Wh Portable Power Station', category: 'Solar & Backup', price: 14999, cost: 11200, quantity: 4, lowStockLevel: 5 },
-      { id: 'prd-2', sku: 'SKU-0002', barcode: '6009880123025', name: '550W Monocrystalline Solar Panel', category: 'Solar & Backup', price: 2450, cost: 1780, quantity: 18, lowStockLevel: 6 },
-      { id: 'prd-3', sku: 'SKU-0003', barcode: '6009880123032', name: 'Ellies Surge Protector Multi-Plug 6-Way', category: 'Electrical', price: 349, cost: 210, quantity: 3, lowStockLevel: 10 },
-      { id: 'prd-4', sku: 'SKU-0004', barcode: '6009880123049', name: 'Typek A4 Copy Paper Box (5 Reams)', category: 'Office Supplies', price: 420, cost: 310, quantity: 42, lowStockLevel: 15 },
-      { id: 'prd-5', sku: 'SKU-0005', barcode: '6009880123056', name: 'Brother TN-2355 Toner Cartridge', category: 'Office Supplies', price: 980, cost: 640, quantity: 2, lowStockLevel: 5 },
-      { id: 'prd-6', sku: 'SKU-0006', barcode: '6009880123063', name: 'Bosch 18V Cordless Drill Kit', category: 'Hardware & Tools', price: 2890, cost: 2050, quantity: 9, lowStockLevel: 4 },
-      { id: 'prd-7', sku: 'SKU-0007', barcode: '6009880123070', name: 'Makita 115mm Angle Grinder', category: 'Hardware & Tools', price: 1650, cost: 1180, quantity: 11, lowStockLevel: 4 },
-      { id: 'prd-8', sku: 'SKU-0008', barcode: '6009880123087', name: '20L Heavy-Duty Industrial Degreaser', category: 'Cleaning & Consumables', price: 590, cost: 340, quantity: 16, lowStockLevel: 5 },
-      { id: 'prd-9', sku: 'SKU-0009', barcode: '6009880123094', name: '24000mAh Magnetic Power Bank', category: 'Electronics', price: 699, cost: 410, quantity: 22, lowStockLevel: 8 },
-      { id: 'prd-10', sku: 'SKU-0010', barcode: '6009880123108', name: 'LTE Dual-SIM Backup Router', category: 'Connectivity', price: 1490, cost: 990, quantity: 6, lowStockLevel: 5 },
-      { id: 'prd-11', sku: 'SKU-0011', barcode: '', name: 'On-Site Inverter Installation & COC', category: 'Services', price: 3500, cost: 1200, quantity: 99, lowStockLevel: 0, isService: true },
-      { id: 'prd-12', sku: 'SKU-0012', barcode: '', name: 'Annual Office Equipment Service Call', category: 'Services', price: 1250, cost: 400, quantity: 99, lowStockLevel: 0, isService: true },
+      { id: 'prd-1', sku: 'SKU-0001', barcode: '6009880123018', name: 'EcoFlow 1024Wh Portable Power Station', category: 'Solar & Backup', price: 14999, cost: 11200, quantity: 4, lowStockLevel: 5, version: 1, locationStock: { 'loc-main': 4 }, fifoLots: [{ id: 'lot-init-1', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 4, unitCost: 11200, locationId: 'loc-main' }] },
+      { id: 'prd-2', sku: 'SKU-0002', barcode: '6009880123025', name: '550W Monocrystalline Solar Panel', category: 'Solar & Backup', price: 2450, cost: 1780, quantity: 18, lowStockLevel: 6, version: 1, locationStock: { 'loc-main': 18 }, fifoLots: [{ id: 'lot-init-2', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 18, unitCost: 1780, locationId: 'loc-main' }] },
+      { id: 'prd-3', sku: 'SKU-0003', barcode: '6009880123032', name: 'Ellies Surge Protector Multi-Plug 6-Way', category: 'Electrical', price: 349, cost: 210, quantity: 3, lowStockLevel: 10, version: 1, locationStock: { 'loc-main': 3 }, fifoLots: [{ id: 'lot-init-3', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 3, unitCost: 210, locationId: 'loc-main' }] },
+      { id: 'prd-4', sku: 'SKU-0004', barcode: '6009880123049', name: 'Typek A4 Copy Paper Box (5 Reams)', category: 'Office Supplies', price: 420, cost: 310, quantity: 42, lowStockLevel: 15, version: 1, locationStock: { 'loc-main': 42 }, fifoLots: [{ id: 'lot-init-4', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 42, unitCost: 310, locationId: 'loc-main' }] },
+      { id: 'prd-5', sku: 'SKU-0005', barcode: '6009880123056', name: 'Brother TN-2355 Toner Cartridge', category: 'Office Supplies', price: 980, cost: 640, quantity: 2, lowStockLevel: 5, version: 1, locationStock: { 'loc-main': 2 }, fifoLots: [{ id: 'lot-init-5', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 2, unitCost: 640, locationId: 'loc-main' }] },
+      { id: 'prd-6', sku: 'SKU-0006', barcode: '6009880123063', name: 'Bosch 18V Cordless Drill Kit', category: 'Hardware & Tools', price: 2890, cost: 2050, quantity: 9, lowStockLevel: 4, version: 1, locationStock: { 'loc-main': 9 }, fifoLots: [{ id: 'lot-init-6', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 9, unitCost: 2050, locationId: 'loc-main' }] },
+      { id: 'prd-7', sku: 'SKU-0007', barcode: '6009880123070', name: 'Makita 115mm Angle Grinder', category: 'Hardware & Tools', price: 1650, cost: 1180, quantity: 11, lowStockLevel: 4, version: 1, locationStock: { 'loc-main': 11 }, fifoLots: [{ id: 'lot-init-7', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 11, unitCost: 1180, locationId: 'loc-main' }] },
+      { id: 'prd-8', sku: 'SKU-0008', barcode: '6009880123087', name: '20L Heavy-Duty Industrial Degreaser', category: 'Cleaning & Consumables', price: 590, cost: 340, quantity: 16, lowStockLevel: 5, version: 1, locationStock: { 'loc-main': 16 }, fifoLots: [{ id: 'lot-init-8', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 16, unitCost: 340, locationId: 'loc-main' }] },
+      { id: 'prd-9', sku: 'SKU-0009', barcode: '6009880123094', name: '24000mAh Magnetic Power Bank', category: 'Electronics', price: 699, cost: 410, quantity: 22, lowStockLevel: 8, version: 1, locationStock: { 'loc-main': 22 }, fifoLots: [{ id: 'lot-init-9', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 22, unitCost: 410, locationId: 'loc-main' }] },
+      { id: 'prd-10', sku: 'SKU-0010', barcode: '6009880123108', name: 'LTE Dual-SIM Backup Router', category: 'Connectivity', price: 1490, cost: 990, quantity: 6, lowStockLevel: 5, version: 1, locationStock: { 'loc-main': 6 }, fifoLots: [{ id: 'lot-init-10', date: offsetDateISO(-30), reference: 'OPENING', quantityRemaining: 6, unitCost: 990, locationId: 'loc-main' }] },
+      { id: 'prd-11', sku: 'SKU-0011', barcode: '', name: 'On-Site Inverter Installation & COC', category: 'Services', price: 3500, cost: 1200, quantity: 99, lowStockLevel: 0, isService: true, version: 1 },
+      { id: 'prd-12', sku: 'SKU-0012', barcode: '', name: 'Annual Office Equipment Service Call', category: 'Services', price: 1250, cost: 400, quantity: 99, lowStockLevel: 0, isService: true, version: 1 },
     ],
     stockMovements: [
-      { id: 'mov-1', productId: 'prd-1', productName: 'EcoFlow 1024Wh Portable Power Station', type: 'out', quantityChange: -2, reason: 'Invoiced Sale (INV-006)', date: offsetDateISO(-2), recordedBy: 'Lerato Mokoena' },
-      { id: 'mov-2', productId: 'prd-4', productName: 'Typek A4 Copy Paper Box (5 Reams)', type: 'in', quantityChange: 30, reason: 'Supplier Delivery (Mondi)', date: offsetDateISO(-4), recordedBy: 'Sipho Dlamini' },
-      { id: 'mov-3', productId: 'prd-3', productName: 'Ellies Surge Protector Multi-Plug 6-Way', type: 'adjustment', quantityChange: -1, reason: 'Damaged / Write-off', date: offsetDateISO(-6), recordedBy: 'Sipho Dlamini' },
+      { id: 'mov-1', productId: 'prd-1', productName: 'EcoFlow 1024Wh Portable Power Station', type: 'out', quantityChange: -2, reason: 'Invoiced Sale (INV-006)', date: offsetDateISO(-2), recordedBy: 'Lerato Mokoena', locationId: 'loc-main', unitCost: 11200 },
+      { id: 'mov-2', productId: 'prd-4', productName: 'Typek A4 Copy Paper Box (5 Reams)', type: 'in', quantityChange: 30, reason: 'Supplier Delivery (Mondi)', date: offsetDateISO(-4), recordedBy: 'Sipho Dlamini', locationId: 'loc-main', unitCost: 310 },
+      { id: 'mov-3', productId: 'prd-3', productName: 'Ellies Surge Protector Multi-Plug 6-Way', type: 'adjustment', quantityChange: -1, reason: 'Damaged / Write-off', date: offsetDateISO(-6), recordedBy: 'Sipho Dlamini', locationId: 'loc-main', unitCost: 210 },
     ],
+    suppliers: [
+      { id: 'sup-1', name: 'Mustek Depot', contactName: 'Dumisani Ndlovu', email: 'orders@mustekdepot.co.za', phone: '+27 11 237 1000', address: '322 15th Rd, Midrand, 1685', vatNumber: '4210112233', paymentTermsDays: 30, active: true, createdAt: offsetDateISO(-60) },
+      { id: 'sup-2', name: 'Mondi Paper Distributors', contactName: 'Annelize Pretorius', email: 'sales@mondidist.co.za', phone: '+27 12 804 5500', address: '14 Waltloo Ave, Pretoria, 0184', vatNumber: '4310998877', paymentTermsDays: 14, active: true, createdAt: offsetDateISO(-45) },
+    ],
+    purchaseOrders: [],
+    goodsReceivedNotes: [],
+    stocktakes: [],
+    stockAdjustments: [],
     customers: [
       { id: 'cus-1', name: 'Dr. Bongani Khumalo', company: 'Pretoria East Dental Studio', phone: '+27 82 441 9021', email: 'admin@ptadental.co.za', address: '112 Lynnwood Rd, Pretoria, 0081', vatNumber: '4120192831', notes: 'Prefers EFT with POP sent via Email.', createdAt: '2024-02-12' },
       { id: 'cus-2', name: 'Pieter van der Merwe', company: 'Van der Merwe Logistics', phone: '+27 83 309 4418', email: 'pieter@vdmlogistics.co.za', address: '18 Industrial Rd, Germiston, 1401', vatNumber: '4290184722', notes: 'Orders stationery & hardware monthly.', createdAt: '2024-03-04' },
@@ -225,10 +207,10 @@ export function createExampleTradersWorkspace(tenantId = 'tenant-example-traders
       },
     ],
     expenses: [
-      { id: 'exp-1', date: offsetDateISO(-18), category: 'Rent', supplier: 'Hatfield Property Trust', description: 'Showroom & Storeroom Rent', amount: 14500, vatAmount: 1891.3, paid: true },
-      { id: 'exp-2', date: offsetDateISO(-12), category: 'Stock', supplier: 'Mustek Depot', description: 'EcoFlow & LTE Router Stock Replenishment', amount: 18400, vatAmount: 2400, paid: false },
-      { id: 'exp-3', date: offsetDateISO(-7), category: 'Fuel', supplier: 'Engen Service Station', description: 'Delivery Bakkie Diesel', amount: 1850, vatAmount: 0, paid: true },
-      { id: 'exp-4', date: offsetDateISO(-3), category: 'Data', supplier: 'Vodacom Business SA', description: 'Fibre + Failover LTE Data', amount: 1299, vatAmount: 169.43, paid: true },
+      { id: 'exp-1', date: offsetDateISO(-18), category: 'Rent', supplier: 'Hatfield Property Trust', description: 'Showroom & Storeroom Rent', amount: 14500, vatAmount: 1891.3, vatTreatment: 'standard', paid: true, approvalStatus: 'Approved', approvedBy: 'Thabo Ngomane', approvedAt: offsetDateISO(-18) },
+      { id: 'exp-2', date: offsetDateISO(-12), category: 'Stock', supplier: 'Mustek Depot', description: 'EcoFlow & LTE Router Stock Replenishment', amount: 18400, vatAmount: 2400, vatTreatment: 'standard', paid: false, approvalStatus: 'Approved', approvedBy: 'Thabo Ngomane', approvedAt: offsetDateISO(-12) },
+      { id: 'exp-3', date: offsetDateISO(-7), category: 'Fuel', supplier: 'Engen Service Station', description: 'Delivery Bakkie Diesel', amount: 1850, vatAmount: 0, vatTreatment: 'zero_rated', paid: true, approvalStatus: 'Approved', approvedBy: 'Thabo Ngomane', approvedAt: offsetDateISO(-7) },
+      { id: 'exp-4', date: offsetDateISO(-3), category: 'Data', supplier: 'Vodacom Business SA', description: 'Fibre + Failover LTE Data', amount: 1299, vatAmount: 169.43, vatTreatment: 'standard', paid: true, approvalStatus: 'Approved', approvedBy: 'Thabo Ngomane', approvedAt: offsetDateISO(-3) },
     ],
     staff: [
       { id: 'stf-1', name: 'Thabo Ngomane', role: 'Owner / Managing Director', phone: '+27 82 555 0101', email: 'owner@centriclabs.co.za', startDate: '2021-03-01', leaveBalance: 18, clockedIn: false, hoursWorkedToday: 0 },
@@ -257,6 +239,7 @@ export function createExampleTradersWorkspace(tenantId = 'tenant-example-traders
     settings: {
       companyName: 'Example Traders (Pty) Ltd',
       tradingAs: 'Example Traders',
+      vatRegistered: true,
       vatNumber: '4190284751',
       regNumber: '2021/482910/07',
       address: '428 Pretorius Street, Hatfield, Pretoria, 0083',
@@ -276,13 +259,18 @@ export function createExampleTradersWorkspace(tenantId = 'tenant-example-traders
       nextInvoiceNumber: 4,
       nextQuoteNumber: 2,
       nextCreditNoteNumber: 1,
+      nextPoNumber: 1,
+      nextGrnNumber: 1,
+      nextStocktakeNumber: 1,
       allowBackorder: false,
+      valuationMethod: 'weighted_average',
+      materialAdjustmentThreshold: 5000,
       onboardingCompleted: true,
     },
     teamAccess: [
-      { id: 'usr-owner', name: 'Thabo Ngomane', email: 'owner@centriclabs.co.za', role: 'owner', active: true, emailVerified: true },
-      { id: 'usr-staff', name: 'Lerato Mokoena', email: 'sales@centriclabs.co.za', role: 'staff', active: true, emailVerified: true },
-      { id: 'usr-acc', name: 'Priya Naidoo', email: 'accounts@centriclabs.co.za', role: 'accountant', active: true, emailVerified: true },
+      { id: 'usr-owner', name: 'Thabo Ngomane', email: 'owner@centriclabs.co.za', role: 'owner', active: true, emailVerified: true, mfaEnabled: false },
+      { id: 'usr-staff', name: 'Lerato Mokoena', email: 'sales@centriclabs.co.za', role: 'staff', active: true, emailVerified: true, mfaEnabled: false },
+      { id: 'usr-acc', name: 'Priya Naidoo', email: 'accounts@centriclabs.co.za', role: 'accountant', active: true, emailVerified: true, mfaEnabled: false },
     ],
     deletionRequests: [],
     auditLog: [],
@@ -293,8 +281,21 @@ export function createExampleTradersWorkspace(tenantId = 'tenant-example-traders
 export function createBlankWorkspace(tenantId: string, companyName: string, ownerUser: StoredUserRecord): TenantWorkspace {
   return {
     tenantId,
+    locations: [
+      {
+        id: 'loc-main',
+        code: 'MAIN',
+        name: 'Main Warehouse',
+        isDefault: true,
+      },
+    ],
     products: [],
     stockMovements: [],
+    suppliers: [],
+    purchaseOrders: [],
+    goodsReceivedNotes: [],
+    stocktakes: [],
+    stockAdjustments: [],
     customers: [],
     documents: [],
     expenses: [],
@@ -319,6 +320,7 @@ export function createBlankWorkspace(tenantId: string, companyName: string, owne
     settings: {
       companyName,
       tradingAs: companyName,
+      vatRegistered: false,
       vatNumber: '',
       regNumber: '',
       address: '',
@@ -339,7 +341,12 @@ export function createBlankWorkspace(tenantId: string, companyName: string, owne
       nextInvoiceNumber: 1,
       nextQuoteNumber: 1,
       nextCreditNoteNumber: 1,
+      nextPoNumber: 1,
+      nextGrnNumber: 1,
+      nextStocktakeNumber: 1,
       allowBackorder: false,
+      valuationMethod: 'weighted_average',
+      materialAdjustmentThreshold: 5000,
       onboardingCompleted: false,
     },
     teamAccess: [
@@ -350,6 +357,7 @@ export function createBlankWorkspace(tenantId: string, companyName: string, owne
         role: 'owner',
         active: true,
         emailVerified: ownerUser.emailVerified,
+        mfaEnabled: Boolean(ownerUser.mfaEnabled),
       },
     ],
     deletionRequests: [],
@@ -363,6 +371,7 @@ function getEmptyDatabase(): DatabaseSchema {
     users: [],
     tenants: {},
     uploads: {},
+    sessions: {},
     deletionRequests: [],
     idempotency: {},
     resetTokens: {},
@@ -434,6 +443,7 @@ function getInitialSeedDatabase(): DatabaseSchema {
       [tenantId]: createExampleTradersWorkspace(tenantId),
     },
     uploads: {},
+    sessions: {},
     deletionRequests: [],
     idempotency: {},
     resetTokens: {},
@@ -448,6 +458,38 @@ let writeCount = 0;
 let lastBackupAt = 0;
 let isWriting = false;
 
+function pruneExpiredRecords(db: DatabaseSchema): void {
+  const now = Date.now();
+  const idempotencyCutoff = now - 24 * 3600 * 1000;
+  for (const [k, rec] of Object.entries(db.idempotency)) {
+    if (!rec || rec.createdAt < idempotencyCutoff) {
+      delete db.idempotency[k];
+    }
+  }
+  for (const [k, rec] of Object.entries(db.resetTokens)) {
+    if (!rec || rec.expiresAt < now) {
+      delete db.resetTokens[k];
+    }
+  }
+  for (const [k, rec] of Object.entries(db.verificationTokens)) {
+    if (!rec || rec.expiresAt < now) {
+      delete db.verificationTokens[k];
+    }
+  }
+  const revokedKeepCutoff = now - 24 * 3600 * 1000;
+  for (const [sid, sess] of Object.entries(db.sessions)) {
+    if (!sess) {
+      delete db.sessions[sid];
+      continue;
+    }
+    const expMs = Date.parse(sess.expiresAt);
+    const revMs = sess.revokedAt ? Date.parse(sess.revokedAt) : NaN;
+    if ((Number.isFinite(expMs) && expMs < now) || (Number.isFinite(revMs) && revMs < revokedKeepCutoff)) {
+      delete db.sessions[sid];
+    }
+  }
+}
+
 function normalizeLoadedDb(parsed: Partial<DatabaseSchema>): DatabaseSchema {
   return {
     users: (parsed.users || []).map((u) => ({
@@ -455,19 +497,66 @@ function normalizeLoadedDb(parsed: Partial<DatabaseSchema>): DatabaseSchema {
       active: u.active !== false,
       emailVerified: u.emailVerified !== false,
       tokenVersion: typeof u.tokenVersion === 'number' ? u.tokenVersion : 1,
+      mfaEnabled: Boolean(u.mfaEnabled),
     })),
     tenants: Object.fromEntries(
-      Object.entries(parsed.tenants || {}).map(([tid, ws]) => [
-        tid,
-        {
-          ...ws,
-          timeEntries: ws.timeEntries || [],
-          auditLog: ws.auditLog || [],
-          deletionRequests: ws.deletionRequests || [],
-        },
-      ])
+      Object.entries(parsed.tenants || {}).map(([tid, ws]) => {
+        const defaultLoc: InventoryLocation = {
+          id: 'loc-main',
+          code: 'MAIN',
+          name: 'Main Warehouse',
+          isDefault: true,
+        };
+        const locations = Array.isArray(ws.locations) && ws.locations.length > 0 ? ws.locations : [defaultLoc];
+        const primaryLocId = (locations.find((l) => l.isDefault) || locations[0])!.id;
+        return [
+          tid,
+          {
+            ...ws,
+            locations,
+            products: (ws.products || []).map((p) => ({
+              ...p,
+              version: typeof p.version === 'number' ? p.version : 1,
+              locationStock: p.isService
+                ? undefined
+                : p.locationStock && Object.keys(p.locationStock).length > 0
+                ? p.locationStock
+                : { [primaryLocId]: p.quantity },
+            })),
+            documents: (ws.documents || []).map((d) => ({
+              ...d,
+              version: typeof d.version === 'number' ? d.version : 1,
+            })),
+            expenses: (ws.expenses || []).map((e) => ({
+              ...e,
+              approvalStatus: e.approvalStatus || 'Approved',
+            })),
+            suppliers: ws.suppliers || [],
+            purchaseOrders: ws.purchaseOrders || [],
+            goodsReceivedNotes: ws.goodsReceivedNotes || [],
+            stocktakes: ws.stocktakes || [],
+            stockAdjustments: ws.stockAdjustments || [],
+            timeEntries: ws.timeEntries || [],
+            auditLog: ws.auditLog || [],
+            deletionRequests: ws.deletionRequests || [],
+            settings: {
+              ...ws.settings,
+              vatRegistered:
+                ws.settings.vatRegistered !== undefined
+                  ? ws.settings.vatRegistered
+                  : Boolean(ws.settings.vatNumber),
+              valuationMethod: ws.settings.valuationMethod || 'weighted_average',
+              materialAdjustmentThreshold: ws.settings.materialAdjustmentThreshold ?? 5000,
+              nextPoNumber: ws.settings.nextPoNumber || 1,
+              nextGrnNumber: ws.settings.nextGrnNumber || 1,
+              nextStocktakeNumber: ws.settings.nextStocktakeNumber || 1,
+            },
+          },
+        ];
+      })
     ),
     uploads: parsed.uploads || {},
+    sessions: parsed.sessions || {},
     deletionRequests: parsed.deletionRequests || [],
     idempotency: parsed.idempotency || {},
     resetTokens: parsed.resetTokens || {},
@@ -475,10 +564,10 @@ function normalizeLoadedDb(parsed: Partial<DatabaseSchema>): DatabaseSchema {
   };
 }
 
-function rotateBackupIfNeeded(storePath: string, backupsDir: string): void {
+function rotateBackupIfNeeded(storePath: string, backupsDir: string, force = false): void {
   const now = Date.now();
   if (!fs.existsSync(storePath)) return;
-  if (writeCount % 20 !== 0 && now - lastBackupAt < BACKUP_INTERVAL_MS) return;
+  if (!force && writeCount % 20 !== 0 && now - lastBackupAt < BACKUP_INTERVAL_MS) return;
   lastBackupAt = now;
 
   try {
@@ -503,10 +592,13 @@ function rotateBackupIfNeeded(storePath: string, backupsDir: string): void {
 function performAtomicDiskWrite(db: DatabaseSchema): void {
   const { storePath, backupsDir } = getPaths();
   ensureStorageDirs();
+  pruneExpiredRecords(db);
   writeCount += 1;
   rotateBackupIfNeeded(storePath, backupsDir);
+  const plainJson = JSON.stringify(db, null, 2);
+  const persisted = encryptStoreSnapshotIfEnabled(plainJson);
   const tmpPath = `${storePath}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(tmpPath, persisted, { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, storePath);
 }
 
@@ -575,14 +667,16 @@ export function loadDb(): DatabaseSchema {
     const raw = fs.readFileSync(storePath, 'utf8');
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw);
+      const plainJson = decryptStoreSnapshotIfNeeded(raw);
+      parsed = JSON.parse(plainJson);
     } catch (err) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const corruptPath = path.join(dataDir, `store.corrupt-${stamp}.json`);
       fs.copyFileSync(storePath, corruptPath);
       console.error(
-        `CRITICAL: ${storePath} contains invalid JSON. Preserved corrupt file at ${corruptPath}. Refusing to overwrite database.`
+        `CRITICAL: ${storePath} could not be decrypted or parsed. Preserved snapshot at ${corruptPath}. Refusing to overwrite database.`
       );
+      if (err instanceof DecryptionError) throw err;
       throw err instanceof Error ? err : new Error('Corrupt store.json');
     }
 
@@ -598,6 +692,7 @@ export function loadDb(): DatabaseSchema {
     }
 
     dbCache = normalizeLoadedDb(obj);
+    pruneExpiredRecords(dbCache);
     return dbCache;
   }
 
@@ -681,6 +776,7 @@ export function updateUserRecord(
             active: updated.active,
             mustChangePassword: updated.mustChangePassword,
             emailVerified: updated.emailVerified,
+            mfaEnabled: Boolean(updated.mfaEnabled),
           }
         : t
     );
@@ -691,6 +787,114 @@ export function updateUserRecord(
 
 export function bumpUserTokenVersion(userId: string): void {
   updateUserRecord(userId, (u) => ({ ...u, tokenVersion: (u.tokenVersion || 1) + 1 }));
+}
+
+// Server-side Session Registry & Revocation
+export function createUserSession(params: {
+  userId: string;
+  tenantId: string;
+  ip: string;
+  userAgent: string;
+}): SessionRecord {
+  const db = loadDb();
+  const now = Date.now();
+  const id = `ses-${crypto.randomUUID()}`;
+  const rec: SessionRecord = {
+    id,
+    userId: params.userId,
+    tenantId: params.tenantId,
+    createdAt: new Date(now).toISOString(),
+    lastActivityAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + SESSION_ABSOLUTE_TTL_SECONDS * 1000).toISOString(),
+    ip: (params.ip || 'unknown').slice(0, 64),
+    userAgent: (params.userAgent || 'Unknown browser').slice(0, 200),
+  };
+  db.sessions[id] = rec;
+  scheduleSave(db);
+  return rec;
+}
+
+export function getActiveSession(sessionId: string): SessionRecord | null {
+  const db = loadDb();
+  const rec = db.sessions[sessionId];
+  if (!rec || rec.revokedAt) return null;
+  const now = Date.now();
+  const expMs = Date.parse(rec.expiresAt);
+  const lastActMs = Date.parse(rec.lastActivityAt);
+  if (Number.isFinite(expMs) && expMs <= now) {
+    delete db.sessions[sessionId];
+    scheduleSave(db);
+    return null;
+  }
+  if (Number.isFinite(lastActMs) && now - lastActMs > SESSION_IDLE_TTL_SECONDS * 1000) {
+    delete db.sessions[sessionId];
+    scheduleSave(db);
+    return null;
+  }
+  return rec;
+}
+
+export function touchUserSession(sessionId: string): SessionRecord | null {
+  const rec = getActiveSession(sessionId);
+  if (!rec) return null;
+  const now = Date.now();
+  const prevMs = Date.parse(rec.lastActivityAt);
+  if (!Number.isFinite(prevMs) || now - prevMs >= 60_000) {
+    const db = loadDb();
+    rec.lastActivityAt = new Date(now).toISOString();
+    db.sessions[sessionId] = rec;
+    scheduleSave(db);
+  }
+  return rec;
+}
+
+export function listUserSessions(userId: string, currentSessionId?: string): ActiveSessionInfo[] {
+  const db = loadDb();
+  const now = Date.now();
+  const results: ActiveSessionInfo[] = [];
+  for (const rec of Object.values(db.sessions)) {
+    if (rec.userId !== userId || rec.revokedAt) continue;
+    const expMs = Date.parse(rec.expiresAt);
+    const lastActMs = Date.parse(rec.lastActivityAt);
+    if (Number.isFinite(expMs) && expMs <= now) continue;
+    if (Number.isFinite(lastActMs) && now - lastActMs > SESSION_IDLE_TTL_SECONDS * 1000) continue;
+    results.push({
+      id: rec.id,
+      createdAt: rec.createdAt,
+      lastActivityAt: rec.lastActivityAt,
+      expiresAt: rec.expiresAt,
+      ip: rec.ip,
+      userAgent: rec.userAgent,
+      isCurrent: rec.id === currentSessionId,
+    });
+  }
+  return results.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+}
+
+export function revokeSessionById(sessionId: string, expectedUserId?: string): boolean {
+  const db = loadDb();
+  const rec = db.sessions[sessionId];
+  if (!rec) return false;
+  if (expectedUserId && rec.userId !== expectedUserId) return false;
+  rec.revokedAt = new Date().toISOString();
+  db.sessions[sessionId] = rec;
+  scheduleSave(db);
+  return true;
+}
+
+export function revokeAllUserSessions(userId: string, exceptSessionId?: string): number {
+  const db = loadDb();
+  const nowIso = new Date().toISOString();
+  let count = 0;
+  for (const [sid, rec] of Object.entries(db.sessions)) {
+    if (rec.userId !== userId || rec.revokedAt) continue;
+    if (exceptSessionId && sid === exceptSessionId) continue;
+    rec.revokedAt = nowIso;
+    db.sessions[sid] = rec;
+    count += 1;
+  }
+  if (count > 0) scheduleSave(db);
+  return count;
 }
 
 export function getTenantWorkspace(tenantId: string): TenantWorkspace | null {
@@ -712,19 +916,60 @@ export function updateTenantWorkspace(
   return updated;
 }
 
+/**
+ * Executes a multi-entity mutation against a cloned TenantWorkspace snapshot.
+ * If `fn` throws any error, nothing is committed to db.tenants[tenantId].
+ */
+export function runTenantTransaction<T>(
+  tenantId: string,
+  fn: (wsDraft: TenantWorkspace) => T
+): T | null {
+  const db = loadDb();
+  const existing = db.tenants[tenantId];
+  if (!existing) return null;
+  const draft = structuredClone(existing);
+  const result = fn(draft);
+  draft.lastSynced = nowSASTTime();
+  db.tenants[tenantId] = draft;
+  scheduleSave(db);
+  return result;
+}
+
 export function appendAuditLog(
   tenantId: string,
-  entry: Omit<AuditLogEntry, 'id' | 'timestamp'>
+  entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'integrityHash'>
 ): void {
   const db = loadDb();
   const ws = db.tenants[tenantId];
   if (!ws) return;
+  const id = `aud-${crypto.randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  const details = entry.details ? redactSensitiveText(entry.details) : undefined;
+  const prevHash = ws.auditLog?.[0]?.integrityHash || 'GENESIS';
+  const integrityHash = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        id,
+        timestamp,
+        prevHash,
+        actorUserId: entry.actorUserId || '',
+        action: entry.action,
+        entityType: entry.entityType,
+        entityId: entry.entityId || '',
+        details: details || '',
+      })
+    )
+    .digest('hex');
+
   const logEntry: AuditLogEntry = {
-    id: `aud-${crypto.randomUUID()}`,
-    timestamp: new Date().toISOString(),
+    id,
+    timestamp,
     ...entry,
+    details,
+    integrityHash,
   };
-  ws.auditLog = [logEntry, ...(ws.auditLog || [])].slice(0, 1000);
+  ws.auditLog = [logEntry, ...(ws.auditLog || [])].slice(0, 5000);
   scheduleSave(db);
 }
 
@@ -754,6 +999,7 @@ export function addTeamUserToTenant(
     mustChangePassword: true,
     emailVerified: input.emailVerified,
     tokenVersion: 1,
+    mfaEnabled: false,
   });
   const member: TeamAccessUser = {
     id: userId,
@@ -763,8 +1009,24 @@ export function addTeamUserToTenant(
     active: true,
     mustChangePassword: true,
     emailVerified: input.emailVerified,
+    mfaEnabled: false,
   };
   ws.teamAccess.push(member);
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const hasStaffProfile = ws.staff.some((s) => s.email.toLowerCase() === normalizedEmail);
+  if (!hasStaffProfile) {
+    ws.staff.push({
+      id: `stf-${crypto.randomUUID()}`,
+      name: input.name,
+      role: titleMap[input.role],
+      phone: '',
+      email: normalizedEmail,
+      startDate: getTodayISO(),
+      leaveBalance: 15,
+      clockedIn: false,
+      hoursWorkedToday: 0,
+    });
+  }
   scheduleSave(db);
   return member;
 }
@@ -781,6 +1043,12 @@ export function updateTeamMemberRole(tenantId: string, targetUserId: string, rol
   authEntry.title =
     role === 'owner' ? 'Owner / Admin' : role === 'staff' ? 'Staff / Sales' : 'Accountant (View-only)';
   authEntry.tokenVersion = (authEntry.tokenVersion || 1) + 1;
+  const nowIso = new Date().toISOString();
+  for (const sess of Object.values(db.sessions)) {
+    if (sess.userId === targetUserId && !sess.revokedAt) {
+      sess.revokedAt = nowIso;
+    }
+  }
   scheduleSave(db);
   return true;
 }
@@ -807,6 +1075,14 @@ export function setTeamMemberActive(
   authEntry.active = active;
   teamEntry.active = active;
   authEntry.tokenVersion = (authEntry.tokenVersion || 1) + 1;
+  if (!active) {
+    const nowIso = new Date().toISOString();
+    for (const sess of Object.values(db.sessions)) {
+      if (sess.userId === targetUserId && !sess.revokedAt) {
+        sess.revokedAt = nowIso;
+      }
+    }
+  }
   scheduleSave(db);
   return { ok: true };
 }
@@ -844,7 +1120,6 @@ export function saveUploadedFile(params: {
 }): { ok: true; record: StoredUploadRecord } | { ok: false; error: string } {
   const db = loadDb();
   ensureStorageDirs();
-  const { uploadsDir } = getPaths();
 
   const usage = getTenantUploadUsage(params.tenantId);
   if (usage.count >= TENANT_QUOTA_FILES) {
@@ -855,10 +1130,12 @@ export function saveUploadedFile(params: {
   }
 
   const id = `upl-${crypto.randomUUID()}`;
-  const diskFileName = `${id}.${params.ext}`;
-  const targetPath = path.join(uploadsDir, diskFileName);
-  const { data, encrypted } = encryptBufferIfEnabled(params.buffer);
-  fs.writeFileSync(targetPath, data, { mode: 0o600 });
+  const storedObj = objectStorage.putObject({
+    tenantId: params.tenantId,
+    uploadId: id,
+    ext: params.ext,
+    buffer: params.buffer,
+  });
 
   const record: StoredUploadRecord = {
     id,
@@ -867,9 +1144,12 @@ export function saveUploadedFile(params: {
     purpose: params.purpose,
     mimeType: params.mimeType,
     originalName: params.originalName,
-    diskFileName,
-    sizeBytes: params.buffer.length,
-    encrypted,
+    diskFileName: path.basename(storedObj.storageKey),
+    storageKey: storedObj.storageKey,
+    sizeBytes: storedObj.sizeBytes,
+    sha256: storedObj.sha256,
+    encrypted: storedObj.encrypted,
+    retentionUntil: storedObj.retentionUntil,
     createdAt: new Date().toISOString(),
   };
   db.uploads[id] = record;
@@ -877,20 +1157,25 @@ export function saveUploadedFile(params: {
   return { ok: true, record };
 }
 
+export function findUploadById(uploadId: string): StoredUploadRecord | undefined {
+  const db = loadDb();
+  return db.uploads[uploadId];
+}
+
 export function getUploadForTenant(
   uploadId: string,
   tenantId: string
 ): { record: StoredUploadRecord; buffer: Buffer } | null {
   const db = loadDb();
-  const { uploadsDir } = getPaths();
   const record = db.uploads[uploadId];
   if (!record || record.tenantId !== tenantId) return null;
-  const resolved = path.resolve(uploadsDir, path.basename(record.diskFileName));
-  if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
-    return null;
-  }
-  const raw = fs.readFileSync(resolved);
-  const buffer = decryptBufferIfNeeded(raw, record.encrypted);
+  const buffer = objectStorage.getObject({
+    storageKey: record.storageKey || record.diskFileName,
+    encrypted: record.encrypted,
+    expectedSha256: record.sha256,
+    legacyFallbackName: record.diskFileName,
+  });
+  if (!buffer) return null;
   return { record, buffer };
 }
 
@@ -915,7 +1200,6 @@ export function cleanupOrphanedUploads(tenantId: string, maxAgeMs = 24 * 3600 * 
   const db = loadDb();
   const ws = db.tenants[tenantId];
   if (!ws) return 0;
-  const { uploadsDir } = getPaths();
   const referenced = new Set<string>();
 
   const collect = (u?: string) => {
@@ -933,15 +1217,9 @@ export function cleanupOrphanedUploads(tenantId: string, maxAgeMs = 24 * 3600 * 
   for (const [id, rec] of Object.entries(db.uploads)) {
     if (rec.tenantId !== tenantId) continue;
     if (referenced.has(id)) continue;
-    if (now - Date.parse(rec.createdAt) < maxAgeMs) continue;
-    const resolved = path.resolve(uploadsDir, path.basename(rec.diskFileName));
-    if (resolved.startsWith(uploadsDir + path.sep) && fs.existsSync(resolved)) {
-      try {
-        fs.unlinkSync(resolved);
-      } catch {
-        // ignore
-      }
-    }
+    const retentionExpired = rec.retentionUntil ? Date.parse(rec.retentionUntil) < now : false;
+    if (!retentionExpired && now - Date.parse(rec.createdAt) < maxAgeMs) continue;
+    objectStorage.deleteObject(rec.storageKey || rec.diskFileName, rec.diskFileName);
     delete db.uploads[id];
     removed += 1;
   }
@@ -1048,6 +1326,18 @@ export function anonymizeOrDeleteCustomerRecord(
   return { ok: true, retainedFinancialDocCount };
 }
 
+function deleteUploadFilesByIds(db: DatabaseSchema, uploadIds: Iterable<string>): number {
+  let deleted = 0;
+  for (const uplId of uploadIds) {
+    const rec = db.uploads[uplId];
+    if (!rec) continue;
+    objectStorage.deleteObject(rec.storageKey || rec.diskFileName, rec.diskFileName);
+    delete db.uploads[uplId];
+    deleted += 1;
+  }
+  return deleted;
+}
+
 export function deleteUserAccountById(
   userId: string,
   tenantId: string
@@ -1073,12 +1363,32 @@ export function deleteUserAccountById(
 
   const targetEmail = target.email.toLowerCase();
   db.users = db.users.filter((u) => u.id !== userId);
+  for (const [sid, sess] of Object.entries(db.sessions)) {
+    if (sess.userId === userId) {
+      delete db.sessions[sid];
+    }
+  }
+  for (const [tok, rec] of Object.entries(db.resetTokens)) {
+    if (rec.userId === userId) delete db.resetTokens[tok];
+  }
+  for (const [tok, rec] of Object.entries(db.verificationTokens)) {
+    if (rec.userId === userId) delete db.verificationTokens[tok];
+  }
+
   const ws = db.tenants[tenantId];
   if (ws) {
     ws.teamAccess = ws.teamAccess.filter((t) => t.id !== userId);
     const matchingStaffIds = new Set(
       ws.staff.filter((s) => s.email.toLowerCase() === targetEmail).map((s) => s.id)
     );
+    const orphanedUploadIds: string[] = [];
+    for (const h of ws.hrDocs) {
+      if (matchingStaffIds.has(h.staffId) && h.fileDataUrl) {
+        const m = UPLOAD_REF_REGEX.exec(h.fileDataUrl);
+        if (m?.[1]) orphanedUploadIds.push(m[1]);
+      }
+    }
+    deleteUploadFilesByIds(db, orphanedUploadIds);
     ws.staff = ws.staff.filter((s) => s.email.toLowerCase() !== targetEmail);
     ws.leaveRequests = ws.leaveRequests.filter((l) => !matchingStaffIds.has(l.staffId));
     ws.timeEntries = ws.timeEntries.filter((te) => !matchingStaffIds.has(te.staffId));
@@ -1092,26 +1402,98 @@ export function deleteUserAccountById(
 export function deleteTenantWorkspace(tenantId: string): boolean {
   const db = loadDb();
   if (!db.tenants[tenantId]) return false;
-  const { uploadsDir } = getPaths();
 
-  for (const [uplId, rec] of Object.entries(db.uploads)) {
-    if (rec.tenantId === tenantId) {
-      const resolved = path.resolve(uploadsDir, path.basename(rec.diskFileName));
-      if (resolved.startsWith(uploadsDir + path.sep) && fs.existsSync(resolved)) {
-        try {
-          fs.unlinkSync(resolved);
-        } catch {
-          // ignore
-        }
-      }
-      delete db.uploads[uplId];
+  const tenantUploadIds = Object.values(db.uploads)
+    .filter((rec) => rec.tenantId === tenantId)
+    .map((rec) => rec.id);
+  deleteUploadFilesByIds(db, tenantUploadIds);
+
+  const removedUserIds = new Set(db.users.filter((u) => u.tenantId === tenantId).map((u) => u.id));
+  db.users = db.users.filter((u) => u.tenantId !== tenantId);
+  for (const [sid, sess] of Object.entries(db.sessions)) {
+    if (sess.tenantId === tenantId || removedUserIds.has(sess.userId)) {
+      delete db.sessions[sid];
     }
   }
+  for (const [k, rec] of Object.entries(db.idempotency)) {
+    if (rec.tenantId === tenantId) delete db.idempotency[k];
+  }
+  for (const [tok, rec] of Object.entries(db.resetTokens)) {
+    if (removedUserIds.has(rec.userId)) delete db.resetTokens[tok];
+  }
+  for (const [tok, rec] of Object.entries(db.verificationTokens)) {
+    if (removedUserIds.has(rec.userId)) delete db.verificationTokens[tok];
+  }
 
-  db.users = db.users.filter((u) => u.tenantId !== tenantId);
   delete db.tenants[tenantId];
   scheduleSave(db);
   return true;
+}
+
+export function rotateEncryptionKeys(targetTenantId?: string): {
+  ok: boolean;
+  error?: string;
+  keyId?: string;
+  rotatedFieldsCount?: number;
+  rotatedUploadsCount?: number;
+} {
+  const encStatus = getEncryptionStatus();
+  if (!encStatus.enabled || !encStatus.activeKeyId) {
+    return { ok: false, error: 'Encryption at rest is not configured (set DATA_ENCRYPTION_KEY).' };
+  }
+
+  const db = loadDb();
+  const { storePath, backupsDir, uploadsDir } = getPaths();
+  ensureStorageDirs();
+  rotateBackupIfNeeded(storePath, backupsDir, true);
+
+  let rotatedFieldsCount = 0;
+  let rotatedUploadsCount = 0;
+
+  for (const [tid, ws] of Object.entries(db.tenants)) {
+    if (targetTenantId && tid !== targetTenantId) continue;
+    if (ws.settings.accountNumber && needsSensitiveValueRotation(ws.settings.accountNumber)) {
+      const plain = decryptSensitiveValue(ws.settings.accountNumber);
+      ws.settings.accountNumber = encryptSensitiveValue(plain);
+      rotatedFieldsCount += 1;
+    }
+  }
+
+  for (const u of db.users) {
+    if (targetTenantId && u.tenantId !== targetTenantId) continue;
+    if (u.mfaSecretEnc && needsSensitiveValueRotation(u.mfaSecretEnc)) {
+      u.mfaSecretEnc = encryptSensitiveValue(decryptSensitiveValue(u.mfaSecretEnc));
+      rotatedFieldsCount += 1;
+    }
+    if (u.mfaPendingSecretEnc && needsSensitiveValueRotation(u.mfaPendingSecretEnc)) {
+      u.mfaPendingSecretEnc = encryptSensitiveValue(decryptSensitiveValue(u.mfaPendingSecretEnc));
+      rotatedFieldsCount += 1;
+    }
+  }
+
+  for (const rec of Object.values(db.uploads)) {
+    if (targetTenantId && rec.tenantId !== targetTenantId) continue;
+    const rotated = objectStorage.reEncryptObject({
+      storageKey: rec.storageKey || rec.diskFileName,
+      encrypted: rec.encrypted,
+      expectedSha256: rec.sha256,
+    });
+    if (rotated.updated) {
+      rec.encrypted = rotated.encrypted;
+      rec.sha256 = rotated.sha256;
+      rotatedUploadsCount += 1;
+    }
+  }
+
+  dirty = true;
+  flushWritesSync();
+
+  return {
+    ok: true,
+    keyId: encStatus.activeKeyId,
+    rotatedFieldsCount,
+    rotatedUploadsCount,
+  };
 }
 
 // Idempotency key store (24h retention)
@@ -1227,3 +1609,331 @@ export function listUploadsForTenant(tenantId: string): StoredUploadRecord[] {
   const db = loadDb();
   return Object.values(db.uploads).filter((u) => u.tenantId === tenantId);
 }
+
+export function paginateArray<T>(items: T[], query: PaginationQuery): PaginatedResult<T> {
+  const page = Math.max(1, Math.floor(Number(query.page) || 1));
+  const limit = Math.max(1, Math.min(200, Math.floor(Number(query.limit) || 25)));
+  const total = items.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const offset = (page - 1) * limit;
+  return {
+    items: items.slice(offset, offset + limit),
+    total,
+    page,
+    limit,
+    totalPages,
+  };
+}
+
+export function findUserByFirebaseUid(uid: string): StoredUserRecord | undefined {
+  const db = loadDb();
+  return db.users.find((u) => u.uid === uid);
+}
+
+export function upsertFirebaseUser(input: {
+  uid: string;
+  email: string;
+  name: string;
+  emailVerified: boolean;
+  companyName?: string;
+}): { user: StoredUserRecord; isNewWorkspace: boolean } {
+  const db = loadDb();
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const byUid = db.users.find((u) => u.uid === input.uid);
+  if (byUid) {
+    byUid.emailVerified = byUid.emailVerified || input.emailVerified;
+    scheduleSave(db);
+    return { user: byUid, isNewWorkspace: false };
+  }
+
+  const byEmail = db.users.find((u) => u.email.toLowerCase() === normalizedEmail);
+  if (byEmail) {
+    byEmail.uid = input.uid;
+    byEmail.emailVerified = byEmail.emailVerified || input.emailVerified;
+    const ws = db.tenants[byEmail.tenantId];
+    if (ws) {
+      ws.teamAccess = ws.teamAccess.map((t) =>
+        t.id === byEmail.id ? { ...t, emailVerified: byEmail.emailVerified } : t
+      );
+    }
+    scheduleSave(db);
+    return { user: byEmail, isNewWorkspace: false };
+  }
+
+  const userId = `usr-${crypto.randomUUID()}`;
+  const tenantId = `tenant-${crypto.randomUUID()}`;
+  const displayName = input.name.trim() || normalizedEmail.split('@')[0] || 'Business Owner';
+  const company = input.companyName?.trim() || `${displayName}'s Workspace`;
+  const randomHash = hashPasswordSync(crypto.randomBytes(32).toString('base64url'));
+
+  const created: StoredUserRecord = {
+    id: userId,
+    uid: input.uid,
+    tenantId,
+    name: displayName,
+    email: normalizedEmail,
+    passwordHash: randomHash,
+    role: 'owner',
+    title: 'Owner / Managing Director',
+    phone: '',
+    active: true,
+    emailVerified: input.emailVerified,
+    tokenVersion: 1,
+    mfaEnabled: false,
+  };
+  db.users.push(created);
+  db.tenants[tenantId] = createBlankWorkspace(tenantId, company, created);
+  scheduleSave(db);
+  return { user: created, isNewWorkspace: true };
+}
+
+export const jsonAppRepository: AppRepository = {
+  backendName: 'json',
+  getUploadQuotaBytes: () => TENANT_QUOTA_BYTES,
+  getUploadQuotaFiles: () => TENANT_QUOTA_FILES,
+
+  async findUserByEmail(email) {
+    return findUserByEmail(email);
+  },
+  async findUserById(userId) {
+    return findUserById(userId);
+  },
+  async findUserByFirebaseUid(uid) {
+    return findUserByFirebaseUid(uid);
+  },
+  async listTenantUsers(tenantId) {
+    return listTenantUsers(tenantId);
+  },
+  async createUserAccount(input) {
+    return createUserAccount(input);
+  },
+  async upsertFirebaseUser(input) {
+    return upsertFirebaseUser(input);
+  },
+  async updateUserRecord(userId, updater) {
+    return updateUserRecord(userId, updater);
+  },
+  async bumpUserTokenVersion(userId) {
+    bumpUserTokenVersion(userId);
+  },
+  async updateUserConsent(userId, params) {
+    return updateUserConsent(userId, params);
+  },
+
+  async createUserSession(params) {
+    return createUserSession(params);
+  },
+  async getActiveSession(sessionId) {
+    return getActiveSession(sessionId);
+  },
+  async touchUserSession(sessionId) {
+    return touchUserSession(sessionId);
+  },
+  async listUserSessions(userId, currentSessionId) {
+    return listUserSessions(userId, currentSessionId);
+  },
+  async revokeSessionById(sessionId, expectedUserId) {
+    return revokeSessionById(sessionId, expectedUserId);
+  },
+  async revokeAllUserSessions(userId, exceptSessionId) {
+    return revokeAllUserSessions(userId, exceptSessionId);
+  },
+
+  async getTenantWorkspace(tenantId) {
+    return getTenantWorkspace(tenantId);
+  },
+  async updateTenantWorkspace(tenantId, updater) {
+    return updateTenantWorkspace(tenantId, updater);
+  },
+  async runTenantTransaction(tenantId, fn) {
+    return runTenantTransaction(tenantId, fn);
+  },
+  async appendAuditLog(tenantId, entry) {
+    appendAuditLog(tenantId, entry);
+  },
+
+  async queryTenantDocuments(tenantId, opts) {
+    const ws = getTenantWorkspace(tenantId);
+    if (!ws) return paginateArray([], opts);
+    const q = (opts.q || '').trim().toLowerCase();
+    const filtered = ws.documents.filter((d) => {
+      if (opts.type && d.type !== opts.type) return false;
+      if (opts.status && d.status !== opts.status) return false;
+      if (opts.customerId && d.customerId !== opts.customerId) return false;
+      if (q) {
+        const hay = `${d.number} ${d.customerName} ${d.customerCompany} ${d.notes || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return paginateArray(filtered, opts);
+  },
+  async queryTenantCustomers(tenantId, opts) {
+    const ws = getTenantWorkspace(tenantId);
+    if (!ws) return paginateArray([], opts);
+    const q = (opts.q || '').trim().toLowerCase();
+    const filtered = q
+      ? ws.customers.filter((c) => `${c.name} ${c.company} ${c.email} ${c.phone}`.toLowerCase().includes(q))
+      : ws.customers;
+    return paginateArray(filtered, opts);
+  },
+  async queryTenantProducts(tenantId, opts) {
+    const ws = getTenantWorkspace(tenantId);
+    if (!ws) return paginateArray([], opts);
+    const q = (opts.q || '').trim().toLowerCase();
+    const filtered = ws.products.filter((p) => {
+      if (opts.category && p.category !== opts.category) return false;
+      if (opts.lowStockOnly && (p.isService || p.quantity > p.lowStockLevel)) return false;
+      if (q) {
+        const hay = `${p.sku} ${p.barcode} ${p.name} ${p.category}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return paginateArray(filtered, opts);
+  },
+  async queryTenantStockMovements(tenantId, opts) {
+    const ws = getTenantWorkspace(tenantId);
+    if (!ws) return paginateArray([], opts);
+    const q = (opts.q || '').trim().toLowerCase();
+    const filtered = ws.stockMovements.filter((m) => {
+      if (opts.productId && m.productId !== opts.productId) return false;
+      if (opts.type && m.type !== opts.type) return false;
+      if (q) {
+        const hay = `${m.productName} ${m.reason} ${m.recordedBy}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return paginateArray(filtered, opts);
+  },
+  async queryTenantAuditLogs(tenantId, opts) {
+    const ws = getTenantWorkspace(tenantId);
+    if (!ws) return paginateArray([], opts);
+    const q = (opts.q || '').trim().toLowerCase();
+    const list = ws.auditLog || [];
+    const filtered = list.filter((a) => {
+      if (opts.action && a.action !== opts.action) return false;
+      if (q) {
+        const hay = `${a.action} ${a.actorEmail || ''} ${a.actorName || ''} ${a.entityType} ${a.details || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return paginateArray(filtered, opts);
+  },
+
+  async addTeamUserToTenant(tenantId, input) {
+    return addTeamUserToTenant(tenantId, input);
+  },
+  async updateTeamMemberRole(tenantId, targetUserId, role) {
+    return updateTeamMemberRole(tenantId, targetUserId, role);
+  },
+  async setTeamMemberActive(tenantId, targetUserId, active) {
+    return setTeamMemberActive(tenantId, targetUserId, active);
+  },
+  async removeTeamMember(tenantId, targetUserId) {
+    return removeTeamMember(tenantId, targetUserId);
+  },
+
+  async getTenantUploadUsage(tenantId) {
+    return getTenantUploadUsage(tenantId);
+  },
+  async saveUploadedFile(params) {
+    return saveUploadedFile(params);
+  },
+  async findUploadById(uploadId) {
+    return findUploadById(uploadId);
+  },
+  async getUploadForTenant(uploadId, tenantId) {
+    return getUploadForTenant(uploadId, tenantId);
+  },
+  async getUploadBySignedUrl(uploadId, expRaw, sigRaw) {
+    const rec = findUploadById(uploadId);
+    if (!rec) return { ok: false, status: 404, error: 'File not found.' };
+    const check = objectStorage.verifySignedDownload({
+      uploadId,
+      tenantId: rec.tenantId,
+      expRaw,
+      sigRaw,
+    });
+    if (!check.ok) return { ok: false, status: 403, error: check.error };
+    const found = getUploadForTenant(uploadId, rec.tenantId);
+    if (!found) return { ok: false, status: 404, error: 'File object not found.' };
+    return { ok: true, ...found };
+  },
+  async createSignedUploadUrl(uploadId, tenantId, ttlSeconds) {
+    const rec = findUploadById(uploadId);
+    if (!rec || rec.tenantId !== tenantId) return null;
+    return objectStorage.signDownloadUrl({ uploadId, tenantId, ttlSeconds });
+  },
+  async validateUploadReference(url, tenantId, expectedPurpose) {
+    return validateUploadReference(url, tenantId, expectedPurpose);
+  },
+  async cleanupOrphanedUploads(tenantId, maxAgeMs) {
+    return cleanupOrphanedUploads(tenantId, maxAgeMs);
+  },
+  async listUploadsForTenant(tenantId) {
+    return listUploadsForTenant(tenantId);
+  },
+
+  async addDeletionRequest(tenantId, reqInput) {
+    return addDeletionRequest(tenantId, reqInput);
+  },
+  async anonymizeOrDeleteCustomerRecord(tenantId, customerId) {
+    return anonymizeOrDeleteCustomerRecord(tenantId, customerId);
+  },
+  async deleteUserAccountById(userId, tenantId) {
+    return deleteUserAccountById(userId, tenantId);
+  },
+  async deleteTenantWorkspace(tenantId) {
+    return deleteTenantWorkspace(tenantId);
+  },
+
+  async getIdempotentResponse(tenantId, method, reqPath, key) {
+    return getIdempotentResponse(tenantId, method, reqPath, key);
+  },
+  async saveIdempotentResponse(tenantId, method, reqPath, key, statusCode, body) {
+    saveIdempotentResponse(tenantId, method, reqPath, key, statusCode, body);
+  },
+  async createPasswordResetToken(userId) {
+    return createPasswordResetToken(userId);
+  },
+  async consumePasswordResetToken(rawToken) {
+    return consumePasswordResetToken(rawToken);
+  },
+  async createEmailVerificationToken(userId) {
+    return createEmailVerificationToken(userId);
+  },
+  async consumeEmailVerificationToken(rawToken) {
+    return consumeEmailVerificationToken(rawToken);
+  },
+
+  async rotateEncryptionKeys(targetTenantId) {
+    return rotateEncryptionKeys(targetTenantId);
+  },
+  async exportSnapshotForBackup() {
+    return structuredClone(loadDb());
+  },
+  async checkHealth() {
+    const start = Date.now();
+    try {
+      loadDb();
+      const storage = objectStorage.checkHealth();
+      if (!storage.ok) {
+        return { ok: false, backend: 'json', latencyMs: Date.now() - start, error: storage.error };
+      }
+      return { ok: true, backend: 'json', latencyMs: Date.now() - start };
+    } catch (err) {
+      return {
+        ok: false,
+        backend: 'json',
+        latencyMs: Date.now() - start,
+        error: err instanceof Error ? err.message : 'Repository health check failed.',
+      };
+    }
+  },
+  async close() {
+    flushWritesSync();
+  },
+};

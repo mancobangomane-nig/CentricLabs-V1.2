@@ -250,7 +250,7 @@ export function QuotesInvoicesPage() {
           <div className="space-y-3 md:hidden">
             {paginated.map((doc) => {
               const totals = calcDocumentTotals(doc);
-              const bal = getDocumentBalance(doc);
+              const bal = getDocumentBalance(doc, documents);
               return (
                 <div
                   key={doc.id}
@@ -261,13 +261,19 @@ export function QuotesInvoicesPage() {
                       <button
                         type="button"
                         onClick={() => openDocument(doc)}
-                        className="text-base font-bold font-mono text-[#231F1B] underline"
+                        className="text-base font-bold font-mono tabular-nums text-[#231F1B] underline"
                       >
                         {doc.number}
                       </button>
                       <div className="text-sm font-semibold text-stone-800">
                         {doc.customerCompany || doc.customerName}
                       </div>
+                      {doc.type === 'invoice' && doc.deliveryStatus && (
+                        <div className="text-xs text-stone-600">Delivery: {doc.deliveryStatus}</div>
+                      )}
+                      {doc.type === 'credit_note' && doc.creditForNumber && (
+                        <div className="text-xs text-stone-600">For {doc.creditForNumber}</div>
+                      )}
                     </div>
                     <span className={`px-2.5 py-1 text-xs font-semibold rounded-md border ${badgeClass(doc.status)}`}>
                       {doc.status}
@@ -278,9 +284,11 @@ export function QuotesInvoicesPage() {
                     <span>Due {formatDisplayDate(doc.dueDate)}</span>
                   </div>
                   <div className="flex items-center justify-between pt-2 border-t border-stone-100 text-sm">
-                    <span className="font-mono font-bold text-[#231F1B]">{formatZAR(totals.total)}</span>
+                    <span className="font-mono tabular-nums font-bold text-[#231F1B]">
+                      {formatZAR(totals.total)}
+                    </span>
                     {doc.type === 'invoice' && (
-                      <span className="text-xs font-mono text-[#A0431C] font-semibold">
+                      <span className="text-xs font-mono tabular-nums text-[#A0431C] font-semibold">
                         Due: {formatZAR(bal.balanceDue)}
                       </span>
                     )}
@@ -295,6 +303,7 @@ export function QuotesInvoicesPage() {
                     </button>
                     {doc.type === 'invoice' &&
                       ['Sent', 'Overdue', 'Partially Paid'].includes(doc.status) &&
+                      bal.balanceCents > 0 &&
                       canWrite && (
                         <button
                           type="button"
@@ -340,13 +349,20 @@ export function QuotesInvoicesPage() {
                 <tbody className="divide-y divide-stone-100 text-sm">
                   {paginated.map((doc) => {
                     const totals = calcDocumentTotals(doc);
-                    const bal = getDocumentBalance(doc);
+                    const bal = getDocumentBalance(doc, documents);
                     return (
                       <tr key={doc.id} className="hover:bg-stone-50/70">
-                        <td className="px-4 py-3 font-mono font-bold text-[#231F1B]">
-                          <button type="button" onClick={() => openDocument(doc)} className="hover:underline">
+                        <td className="px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => openDocument(doc)}
+                            className="font-mono tabular-nums font-bold text-[#231F1B] hover:underline"
+                          >
                             {doc.number}
                           </button>
+                          {doc.type === 'credit_note' && doc.creditForNumber && (
+                            <div className="text-xs text-stone-600">For {doc.creditForNumber}</div>
+                          )}
                         </td>
                         <td className="px-4 py-3">
                           <div className="font-medium text-[#231F1B]">{doc.customerCompany || doc.customerName}</div>
@@ -364,11 +380,14 @@ export function QuotesInvoicesPage() {
                           >
                             {doc.status}
                           </span>
+                          {doc.type === 'invoice' && doc.deliveryStatus && (
+                            <div className="text-xs text-stone-600 mt-1">{doc.deliveryStatus}</div>
+                          )}
                         </td>
-                        <td className="px-4 py-3 text-right font-mono font-semibold text-[#231F1B]">
+                        <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-[#231F1B]">
                           {formatZAR(totals.total)}
                         </td>
-                        <td className="px-4 py-3 text-right font-mono font-semibold text-[#A0431C]">
+                        <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-[#A0431C]">
                           {doc.type === 'invoice' ? formatZAR(bal.balanceDue) : '—'}
                         </td>
                         <td className="px-4 py-3 text-right space-x-2">
@@ -381,6 +400,7 @@ export function QuotesInvoicesPage() {
                           </button>
                           {doc.type === 'invoice' &&
                             ['Sent', 'Overdue', 'Partially Paid'].includes(doc.status) &&
+                            bal.balanceCents > 0 &&
                             canWrite && (
                               <button
                                 type="button"

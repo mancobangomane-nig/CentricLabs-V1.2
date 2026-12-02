@@ -419,7 +419,7 @@ describe('Business Logic, Stock, SARS & POPIA Flows', () => {
     const voidRes = await ownerAgent
       .post(`/api/documents/${draftId}/void`)
       .set('Origin', ORIGIN)
-      .send({ reason: 'Customer cancelled order' });
+      .send({ reason: 'Customer cancelled order', disposition: 'not_dispatched', reversePayments: true });
     expect(voidRes.status).toBe(200);
     expect(voidRes.body.document.status).toBe('Voided');
 

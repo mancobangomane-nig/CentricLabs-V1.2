@@ -3,7 +3,7 @@ import { Edit3, Mail, MapPin, Phone, Plus, Search, Users } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { Modal } from '../components/Modal';
 import { Customer } from '../types';
-import { calcDocumentTotals, formatZAR, getDocumentBalance } from '../utils/format';
+import { calcDocumentTotals, centsToRands, formatZAR, getDocumentBalance } from '../utils/format';
 
 export function CustomersPage() {
   const {
@@ -31,6 +31,7 @@ export function CustomersPage() {
   const [email, setEmail] = useState('');
   const [address, setAddress] = useState('');
   const [vatNumber, setVatNumber] = useState('');
+  const [vatRegistered, setVatRegistered] = useState(true);
   const [notes, setNotes] = useState('');
   const [formError, setFormError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -43,6 +44,7 @@ export function CustomersPage() {
   const emailId = useId();
   const addressId = useId();
   const vatId = useId();
+  const vatRegId = useId();
   const notesId = useId();
 
   const handledParamRef = useRef<string | null>(null);
@@ -61,13 +63,32 @@ export function CustomersPage() {
   }, [routeParam, customers, canWrite]);
 
   const metricsByCustomer = useMemo(() => {
-    const map = new Map<string, { billed: number; owed: number }>();
+    const centMap = new Map<string, { billedCents: number; owedCents: number }>();
     for (const d of documents) {
-      if (d.type !== 'invoice' || d.status === 'Draft' || d.status === 'Voided') continue;
-      const prev = map.get(d.customerId) || { billed: 0, owed: 0 };
-      const tot = calcDocumentTotals(d).total;
-      const due = getDocumentBalance(d).balanceDue;
-      map.set(d.customerId, { billed: prev.billed + tot, owed: prev.owed + due });
+      if (d.status === 'Draft' || d.status === 'Voided') continue;
+      if (d.type === 'invoice') {
+        const prev = centMap.get(d.customerId) || { billedCents: 0, owedCents: 0 };
+        const totCents = calcDocumentTotals(d).totalCents;
+        const dueCents = getDocumentBalance(d, documents).balanceCents;
+        centMap.set(d.customerId, {
+          billedCents: prev.billedCents + totCents,
+          owedCents: prev.owedCents + dueCents,
+        });
+      } else if (d.type === 'credit_note') {
+        const prev = centMap.get(d.customerId) || { billedCents: 0, owedCents: 0 };
+        const cnCents = calcDocumentTotals(d).totalCents;
+        centMap.set(d.customerId, {
+          billedCents: Math.max(0, prev.billedCents - cnCents),
+          owedCents: prev.owedCents,
+        });
+      }
+    }
+    const map = new Map<string, { billed: number; owed: number }>();
+    for (const [cid, v] of centMap.entries()) {
+      map.set(cid, {
+        billed: centsToRands(v.billedCents),
+        owed: centsToRands(v.owedCents),
+      });
     }
     return map;
   }, [documents]);
@@ -106,6 +127,7 @@ export function CustomersPage() {
     setEmail('');
     setAddress('');
     setVatNumber('');
+    setVatRegistered(true);
     setNotes('');
     setFormError('');
     setModalOpen(true);
@@ -119,6 +141,7 @@ export function CustomersPage() {
     setEmail(c.email || '');
     setAddress(c.address || '');
     setVatNumber(c.vatNumber || '');
+    setVatRegistered(c.vatRegistered !== false);
     setNotes(c.notes || '');
     setFormError('');
     setModalOpen(true);
@@ -143,7 +166,8 @@ export function CustomersPage() {
           phone: phone.trim(),
           email: email.trim(),
           address: address.trim(),
-          vatNumber: vatNumber.trim(),
+          vatNumber: vatRegistered ? vatNumber.trim() : '',
+          vatRegistered,
           notes: isAccountant ? editing.notes : notes.trim(),
         });
         if (!res.ok) {
@@ -160,7 +184,8 @@ export function CustomersPage() {
         phone: phone.trim(),
         email: email.trim(),
         address: address.trim(),
-        vatNumber: vatNumber.trim(),
+        vatNumber: vatRegistered ? vatNumber.trim() : '',
+        vatRegistered,
         notes: notes.trim(),
       });
       if (!res.ok) {
@@ -328,9 +353,17 @@ export function CustomersPage() {
                           {c.email && <div className="text-[#A0431C]">{c.email}</div>}
                           {c.address && <div className="text-stone-600">{c.address}</div>}
                         </td>
-                        <td className="px-4 py-3 font-mono text-xs text-stone-700">{c.vatNumber || '—'}</td>
-                        <td className="px-4 py-3 text-right font-mono text-stone-700">{formatZAR(m.billed)}</td>
-                        <td className="px-4 py-3 text-right font-mono font-bold text-[#A0431C]">
+                        <td className="px-4 py-3 font-mono text-xs text-stone-700">
+                          {c.vatRegistered === false ? (
+                            <span className="text-stone-500">Non-VAT</span>
+                          ) : (
+                            c.vatNumber || '—'
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-stone-700">
+                          {formatZAR(m.billed)}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums font-bold text-[#A0431C]">
                           {formatZAR(m.owed)}
                         </td>
                         {canWrite && (
@@ -493,10 +526,21 @@ export function CustomersPage() {
             </div>
           </div>
 
+          <label htmlFor={vatRegId} className="flex items-center gap-2 text-sm text-stone-800 cursor-pointer">
+            <input
+              id={vatRegId}
+              type="checkbox"
+              checked={vatRegistered}
+              onChange={(e) => setVatRegistered(e.target.checked)}
+              className="w-4 h-4 accent-[#A0431C]"
+            />
+            <span>Customer is VAT-registered (requires VAT No. on Full Tax Invoices &gt; R 5 000)</span>
+          </label>
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="sm:col-span-2">
               <label htmlFor={addressId} className="block text-sm font-medium text-stone-800 mb-1">
-                Physical Address (SARS Tax Invoices ≥ R 5 000)
+                Physical Address (SARS Tax Invoices &gt; R 5 000)
               </label>
               <input
                 id={addressId}
@@ -515,10 +559,11 @@ export function CustomersPage() {
                 id={vatId}
                 type="text"
                 inputMode="numeric"
-                value={vatNumber}
+                disabled={!vatRegistered}
+                value={vatRegistered ? vatNumber : ''}
                 onChange={(e) => setVatNumber(e.target.value)}
-                placeholder="4XXXXXXXXX"
-                className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg"
+                placeholder={vatRegistered ? '4XXXXXXXXX' : 'Non-VAT vendor'}
+                className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg disabled:bg-stone-100"
               />
             </div>
           </div>

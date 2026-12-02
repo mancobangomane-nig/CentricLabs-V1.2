@@ -174,7 +174,7 @@ function PolicyReconsentModal({ onOpenLegal }: { onOpenLegal: (k: LegalDocumentK
       <div className="space-y-4 text-sm text-stone-700">
         <p>
           We updated our POPIA Privacy Policy and Terms to reflect self-hosted fonts, SARS tax invoice compliance, and
-          persisted offline queue details. Please review and accept to continue.
+          encrypted offline browser storage details. Please review and accept to continue.
         </p>
         <div className="flex gap-3 text-xs">
           <button
@@ -317,7 +317,9 @@ function AuthenticatedApp() {
     setActivePage,
     logout,
     isOffline,
+    offlineSyncState,
     pendingSyncCount,
+    syncIssues,
   } = useApp();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -505,6 +507,35 @@ function AuthenticatedApp() {
           </nav>
 
           <div className="p-4 border-t border-white/10 space-y-3">
+            {offlineSyncState !== 'online' && (
+              <button
+                type="button"
+                onClick={() => setActivePage('dashboard')}
+                className={`w-full px-3 py-2 rounded-lg text-xs font-semibold flex items-center justify-between gap-2 ${
+                  offlineSyncState === 'attention'
+                    ? 'bg-red-500/20 text-red-200 border border-red-400/30'
+                    : 'bg-amber-500/20 text-amber-200 border border-amber-400/30'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  {offlineSyncState === 'syncing' ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                  ) : (
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="truncate">
+                    {offlineSyncState === 'attention'
+                      ? `${syncIssues.length} Sync Issue(s)`
+                      : offlineSyncState === 'syncing'
+                      ? 'Syncing Queue...'
+                      : offlineSyncState === 'offline'
+                      ? 'Offline Mode'
+                      : 'Encrypted Queue'}
+                  </span>
+                </span>
+                <span className="font-mono shrink-0">{pendingSyncCount}</span>
+              </button>
+            )}
             <div className="text-xs text-stone-300">
               <div className="font-semibold text-white truncate">{user.name}</div>
               <div className="truncate">{user.title}</div>
@@ -523,11 +554,24 @@ function AuthenticatedApp() {
         <header className="lg:hidden bg-[#231F1B] text-white px-4 py-3 flex items-center justify-between gap-3 sticky top-0 z-30 no-print">
           <BrandLogo tone="light" size={28} />
           <div className="flex items-center gap-2">
-            {(isOffline || pendingSyncCount > 0) && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-200 text-xs font-semibold">
-                <WifiOff className="w-3.5 h-3.5" aria-hidden="true" />
-                {pendingSyncCount}
-              </span>
+            {offlineSyncState !== 'online' && (
+              <button
+                type="button"
+                onClick={() => setActivePage('dashboard')}
+                aria-label="View offline sync status"
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold ${
+                  offlineSyncState === 'attention'
+                    ? 'bg-red-500/25 text-red-200'
+                    : 'bg-amber-500/20 text-amber-200'
+                }`}
+              >
+                {offlineSyncState === 'syncing' ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <WifiOff className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{pendingSyncCount}</span>
+              </button>
             )}
             <button
               type="button"

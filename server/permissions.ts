@@ -1,4 +1,4 @@
-import { calcDocumentTotals, getDocumentPaymentsTotalCents } from '../shared/money.ts';
+import { getDocumentBalance } from '../shared/money.ts';
 import { getSAWeekStartISO, getTodayISO } from '../shared/dates.ts';
 import { isValidSAVatNumber } from '../shared/validators.ts';
 import { decryptSensitiveValue } from './security.ts';
@@ -21,17 +21,26 @@ export type Resource =
   | 'customer_notes'
   | 'products'
   | 'stock_adjust'
+  | 'stock_approvals'
+  | 'locations'
+  | 'suppliers'
+  | 'purchase_orders'
+  | 'grns'
+  | 'stocktakes'
   | 'documents'
   | 'document_void'
   | 'credit_note'
   | 'payments'
+  | 'payment_reversal'
   | 'expenses'
+  | 'expense_approve'
   | 'staff'
   | 'leave'
   | 'leave_decide'
   | 'hr'
   | 'email'
   | 'settings'
+  | 'security'
   | 'team'
   | 'audit'
   | 'backorder';
@@ -45,19 +54,28 @@ const ROLE_MATRIX: Record<UserRole, Partial<Record<Resource, readonly Action[]>>
     customer_notes: ['read', 'update'],
     products: ['read', 'create', 'update'],
     stock_adjust: ['create'],
+    stock_approvals: ['read', 'update'],
+    locations: ['read', 'create', 'update'],
+    suppliers: ['read', 'create', 'update'],
+    purchase_orders: ['read', 'create', 'update'],
+    grns: ['read', 'create'],
+    stocktakes: ['read', 'create', 'update'],
     documents: ['read', 'create', 'update'],
     document_void: ['create'],
     credit_note: ['create'],
     payments: ['create'],
+    payment_reversal: ['create'],
     expenses: ['read', 'create', 'update'],
+    expense_approve: ['update'],
     staff: ['read', 'create', 'update'],
     leave: ['read', 'create'],
     leave_decide: ['update'],
     hr: ['read', 'create', 'update'],
     email: ['read', 'create'],
     settings: ['read', 'update'],
+    security: ['read', 'update'],
     team: ['read', 'create', 'update', 'delete'],
-    audit: ['read'],
+    audit: ['read', 'export'],
     backorder: ['create'],
   },
   staff: {
@@ -66,6 +84,11 @@ const ROLE_MATRIX: Record<UserRole, Partial<Record<Resource, readonly Action[]>>
     customer_notes: ['read', 'update'],
     products: ['read', 'create', 'update'],
     stock_adjust: ['create'],
+    locations: ['read'],
+    suppliers: ['read'],
+    purchase_orders: ['read', 'create'],
+    grns: ['read', 'create'],
+    stocktakes: ['read', 'create'],
     documents: ['read', 'create', 'update'],
     payments: ['create'],
     staff: ['read_own', 'update'],
@@ -77,6 +100,12 @@ const ROLE_MATRIX: Record<UserRole, Partial<Record<Resource, readonly Action[]>>
     workspace: ['read'],
     customers: ['read'],
     products: ['read'],
+    stock_approvals: ['read'],
+    locations: ['read'],
+    suppliers: ['read'],
+    purchase_orders: ['read'],
+    grns: ['read'],
+    stocktakes: ['read'],
     documents: ['read', 'export'],
     expenses: ['read', 'export'],
     settings: ['read'],
@@ -121,8 +150,12 @@ export function getPriceOverridePolicy(role: UserRole): PriceOverridePolicy {
   return { canOverrideUnitPrice: false, maxLineDiscountPercent: 0, maxDocumentDiscountPercent: 0 };
 }
 
-export function deriveDocumentStatus(doc: QuoteInvoice, todayISO: string): DocumentStatus {
-  if (doc.status === 'Voided' || doc.status === 'Converted' || doc.status === 'Paid') {
+export function deriveDocumentStatus(
+  doc: QuoteInvoice,
+  todayISO: string,
+  allDocuments?: readonly QuoteInvoice[]
+): DocumentStatus {
+  if (doc.status === 'Voided' || doc.status === 'Converted') {
     return doc.status;
   }
   if (doc.type === 'credit_note') {
@@ -136,15 +169,14 @@ export function deriveDocumentStatus(doc: QuoteInvoice, todayISO: string): Docum
   }
   // Invoice
   if (doc.status === 'Draft') return 'Draft';
-  const totalCents = calcDocumentTotals(doc).totalCents;
-  const paidCents = getDocumentPaymentsTotalCents(doc);
-  if (paidCents >= totalCents && totalCents > 0) {
+  const bal = getDocumentBalance(doc, allDocuments);
+  if (bal.balanceCents <= 0 && (bal.totalCents > 0 || bal.creditedCents > 0)) {
     return 'Paid';
   }
   if (doc.dueDate < todayISO) {
     return 'Overdue';
   }
-  if (paidCents > 0) {
+  if (bal.paidCents > 0 || bal.creditedCents > 0) {
     return 'Partially Paid';
   }
   return 'Sent';
@@ -211,11 +243,14 @@ export function computeStaffMetrics(
   });
 }
 
-export function maskBankAccountNumber(raw: string): string {
-  const plain = decryptSensitiveValue(raw);
+function maskPlainAccountNumber(plain: string): string {
   if (!plain) return '';
   if (plain.length <= 4) return '****';
   return `${'*'.repeat(Math.max(4, plain.length - 4))}${plain.slice(-4)}`;
+}
+
+export function maskBankAccountNumber(raw: string): string {
+  return maskPlainAccountNumber(decryptSensitiveValue(raw));
 }
 
 export function isWorkspaceOnboardingReady(settings: BusinessSettings): boolean {
@@ -229,14 +264,22 @@ export function isWorkspaceOnboardingReady(settings: BusinessSettings): boolean 
 }
 
 export function isSupplierTaxInvoiceEligible(settings: BusinessSettings, vatEnabled: boolean): boolean {
-  return Boolean(vatEnabled && isValidSAVatNumber(settings.vatNumber));
+  const registered = settings.vatRegistered !== false;
+  return Boolean(registered && vatEnabled && isValidSAVatNumber(settings.vatNumber));
+}
+
+export function getPdfSettings(settings: BusinessSettings): BusinessSettings {
+  return {
+    ...settings,
+    accountNumber: decryptSensitiveValue(settings.accountNumber),
+  };
 }
 
 export function serializeSettingsForRole(settings: BusinessSettings, role: UserRole): BusinessSettings {
   const decryptedAccount = decryptSensitiveValue(settings.accountNumber);
   return {
     ...settings,
-    accountNumber: role === 'owner' ? decryptedAccount : maskBankAccountNumber(decryptedAccount),
+    accountNumber: role === 'owner' ? decryptedAccount : maskPlainAccountNumber(decryptedAccount),
     onboardingCompleted: isWorkspaceOnboardingReady(settings),
   };
 }
@@ -248,7 +291,7 @@ export function serializeWorkspaceForRole(
   const todayISO = getTodayISO();
   const documents = ws.documents.map((d) => ({
     ...d,
-    status: deriveDocumentStatus(d, todayISO),
+    status: deriveDocumentStatus(d, todayISO, ws.documents),
   }));
 
   const computedStaff = computeStaffMetrics(ws.staff, ws.timeEntries, ws.leaveRequests);
@@ -280,9 +323,29 @@ export function serializeWorkspaceForRole(
       ? allDeletionRequests
       : allDeletionRequests.filter((r) => r.requestedByUserId === auth.userId);
 
+  const sanitizedTeamAccess =
+    auth.role === 'owner'
+      ? ws.teamAccess.map((t) => ({
+          id: t.id,
+          name: t.name,
+          email: t.email,
+          role: t.role,
+          active: t.active,
+          mustChangePassword: Boolean(t.mustChangePassword),
+          emailVerified: t.emailVerified !== false,
+          mfaEnabled: Boolean(t.mfaEnabled),
+        }))
+      : [];
+
   return {
+    locations: ws.locations || [],
     products: ws.products,
     stockMovements: auth.role === 'accountant' ? [] : ws.stockMovements,
+    suppliers: ws.suppliers || [],
+    purchaseOrders: ws.purchaseOrders || [],
+    goodsReceivedNotes: ws.goodsReceivedNotes || [],
+    stocktakes: ws.stocktakes || [],
+    stockAdjustments: auth.role === 'staff' ? [] : (ws.stockAdjustments || []),
     customers,
     documents,
     expenses: auth.role === 'staff' ? [] : ws.expenses,
@@ -292,9 +355,9 @@ export function serializeWorkspaceForRole(
     hrReminders: auth.role === 'owner' ? ws.hrReminders : [],
     emailMessages: auth.role === 'accountant' ? [] : ws.emailMessages,
     settings: serializeSettingsForRole(ws.settings, auth.role),
-    teamAccess: auth.role === 'owner' ? ws.teamAccess : [],
+    teamAccess: sanitizedTeamAccess,
     deletionRequests,
-    auditLog: auth.role === 'owner' ? (ws.auditLog || []).slice(0, 100) : [],
+    auditLog: auth.role === 'owner' ? (ws.auditLog || []).slice(0, 200) : [],
     lastSynced: ws.lastSynced,
   };
 }

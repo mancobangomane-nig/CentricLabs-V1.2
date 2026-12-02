@@ -139,10 +139,10 @@ export const LEGAL_DOCUMENTS: Record<LegalDocumentKey, LegalDocumentContent> = {
         ],
       },
       {
-        heading: '4. Security Controls & Optional Encryption at Rest',
+        heading: '4. Security Controls, TOTP MFA & Encryption at Rest',
         paragraphs: [
-          'Passwords are hashed asynchronously with salted Node.js scrypt; sessions use HMAC-SHA256 cookies marked HttpOnly, SameSite=Lax (or SameSite=None; Secure; Partitioned in preview frames), with server-side tokenVersion revocation, 2-hour idle timeout, and 8-hour absolute limit. Uploaded files undergo magic-byte validation, sandbox headers, and purpose-based role checks.',
-          'At-rest storage: application data is stored in protected JSON storage and file uploads with restricted directory permissions (0700/0600). Sensitive bank account numbers and uploaded files are additionally encrypted at rest with AES-256-GCM whenever the server DATA_ENCRYPTION_KEY is configured by the operator.',
+          'Passwords are hashed asynchronously with salted Node.js scrypt; sessions use HMAC-SHA256 cookies marked HttpOnly, SameSite=Lax (or SameSite=None; Secure; Partitioned in preview frames), with server-side session records, tokenVersion revocation, 2-hour idle timeout, 8-hour absolute limit, active session management, and authenticator TOTP two-factor authentication with single-use backup recovery codes. Uploaded files undergo extension-vs-MIME verification, magic-byte validation, active-content scanning, sandbox headers, and purpose-based role checks.',
+          'At-rest storage: application data is stored with restricted permissions (0700/0600), tamper-evident hash-chained audit logs, and authenticated AES-256-GCM encryption (mandatory in production via DATA_ENCRYPTION_KEY) protecting the persistent store, database backups, banking account numbers, MFA secrets, and uploaded files with versioned key rotation.',
         ],
       },
       {
@@ -182,7 +182,7 @@ export const LEGAL_DOCUMENTS: Record<LegalDocumentKey, LegalDocumentContent> = {
       {
         heading: '4. Offline Queue & Data Continuity',
         paragraphs: [
-          'During load-shedding or network loss, offline mutations are persisted locally in your browser under a per-user queue with idempotency keys until re-synced sequentially via "Sync Now". Clearing browser site data or signing out clears local unsynced entries — always sync when connectivity returns and retain CSV/PDF/JSON backups.',
+          'During load-shedding or network loss, offline mutations are encrypted client-side with Web Crypto AES-GCM and stored in IndexedDB strictly scoped to your authenticated tenant and user identity with idempotency keys and a 24-hour expiration window until re-synced via "Sync Now". Clearing browser site data or signing out deletes local unsynced entries — always sync when connectivity returns and retain CSV/PDF/JSON backups.',
           'Nothing in the VAT Summary Report replaces professional accounting advice or official SARS eFiling VAT201 submissions.',
         ],
       },
@@ -227,10 +227,10 @@ export const LEGAL_DOCUMENTS: Record<LegalDocumentKey, LegalDocumentContent> = {
         ],
       },
       {
-        heading: '2. Consent & Offline Queue Local Storage',
+        heading: '2. Consent Cookie Preference & Encrypted Offline IndexedDB Queue',
         paragraphs: [
           'cl_cookie_consent (Local Storage): remembers your cookie banner decision (essential-only vs optional preferences) and timestamp.',
-          'cl_offline_queue_<userId> (Local Storage): stores unsynced actions created while offline so they survive browser refreshes until you sync. Automatically cleared when you sign out.',
+          'CentricLabsOfflineDB (IndexedDB + non-extractable Web Crypto AES-GCM keys): stores encrypted unsynced mutations created while offline strictly bound to your active tenantId and userId with a 24-hour expiration window. Automatically wiped on sign-out, account erasure, or session expiry (HTTP 401).',
         ],
       },
       {

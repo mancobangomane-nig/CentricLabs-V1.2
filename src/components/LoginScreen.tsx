@@ -25,7 +25,7 @@ interface LoginScreenProps {
 type AuthMode = 'signin' | 'signup' | 'forgot' | 'reset';
 
 export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps) {
-  const { meta, login, signup, forgotPassword, resetPassword, verifyEmailToken } = useApp();
+  const { meta, login, verifyMfaLogin, signup, forgotPassword, resetPassword, verifyEmailToken } = useApp();
 
   const [mode, setMode] = useState<AuthMode>('signin');
   const [name, setName] = useState('');
@@ -34,6 +34,8 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [resetToken, setResetToken] = useState('');
+  const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
+  const [mfaCode, setMfaCode] = useState('');
   const [verifyBanner, setVerifyBanner] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
 
@@ -52,6 +54,7 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
   const companyId = useId();
   const phoneId = useId();
   const resetTokenId = useId();
+  const mfaCodeId = useId();
   const termsId = useId();
   const privacyId = useId();
   const marketingId = useId();
@@ -104,6 +107,8 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
     setError('');
     setInfoMsg('');
     setPassword('');
+    setMfaChallengeToken(null);
+    setMfaCode('');
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -114,8 +119,22 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
 
     try {
       if (mode === 'signin') {
+        if (mfaChallengeToken) {
+          const res = await verifyMfaLogin(mfaChallengeToken, mfaCode.trim());
+          if (!res.ok) {
+            setError(res.error || 'Invalid authenticator or backup recovery code.');
+            if (res.retryAfterSeconds) setRetryAfterSec(res.retryAfterSeconds);
+          }
+          return;
+        }
         const res = await login(email, password);
         if (!res.ok) {
+          if (res.mfaRequired && res.mfaChallengeToken) {
+            setMfaChallengeToken(res.mfaChallengeToken);
+            setMfaCode('');
+            setInfoMsg('Enter the 6-digit code from your authenticator app or a single-use backup code.');
+            return;
+          }
           setError(res.error || 'Invalid email or password.');
           if (res.retryAfterSeconds) setRetryAfterSec(res.retryAfterSeconds);
         }
@@ -261,7 +280,9 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
               <div>
                 <h2 className="text-xl font-bold text-[#231F1B]">
                   {mode === 'signin'
-                    ? 'Sign in to your workspace'
+                    ? mfaChallengeToken
+                      ? 'Two-factor authentication'
+                      : 'Sign in to your workspace'
                     : mode === 'signup'
                     ? 'Register your SME workspace'
                     : mode === 'forgot'
@@ -270,7 +291,9 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
                 </h2>
                 <p className="text-sm text-stone-600 mt-1">
                   {mode === 'signin'
-                    ? 'Enter your work email and password.'
+                    ? mfaChallengeToken
+                      ? `Verify sign-in for ${email || 'your account'}.`
+                      : 'Enter your work email and password.'
                     : mode === 'signup'
                     ? 'Creates a blank isolated tenant workspace ready for your business.'
                     : mode === 'forgot'
@@ -370,7 +393,26 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
                   </>
                 )}
 
-                {(mode === 'signin' || mode === 'signup' || mode === 'forgot') && (
+                {mode === 'signin' && mfaChallengeToken && (
+                  <div>
+                    <label htmlFor={mfaCodeId} className="block text-sm font-medium text-stone-800 mb-1">
+                      Authenticator or Backup Code <span className="text-red-700">*</span>
+                    </label>
+                    <input
+                      id={mfaCodeId}
+                      type="text"
+                      required
+                      autoFocus
+                      autoComplete="one-time-code"
+                      value={mfaCode}
+                      onChange={(e) => setMfaCode(e.target.value)}
+                      placeholder="123456 or ABCD-EFGH"
+                      className="w-full px-3.5 py-2.5 text-base sm:text-sm font-mono tracking-wider border border-stone-300 bg-white rounded-lg focus:outline-none focus:ring-2 focus:ring-[#A0431C]/60 focus:border-[#A0431C]"
+                    />
+                  </div>
+                )}
+
+                {((mode === 'signin' && !mfaChallengeToken) || mode === 'signup' || mode === 'forgot') && (
                   <div>
                     <label htmlFor={emailId} className="block text-sm font-medium text-stone-800 mb-1">
                       Work Email <span className="text-red-700">*</span>
@@ -410,7 +452,7 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
                   </div>
                 )}
 
-                {(mode === 'signin' || mode === 'signup' || mode === 'reset') && (
+                {((mode === 'signin' && !mfaChallengeToken) || mode === 'signup' || mode === 'reset') && (
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label htmlFor={passwordId} className="block text-sm font-medium text-stone-800">
@@ -565,7 +607,9 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
                   {busy
                     ? 'Please wait...'
                     : mode === 'signin'
-                    ? 'Sign In'
+                    ? mfaChallengeToken
+                      ? 'Verify Code & Sign In'
+                      : 'Sign In'
                     : mode === 'signup'
                     ? 'Create Isolated Workspace'
                     : mode === 'forgot'
@@ -573,7 +617,7 @@ export function LoginScreen({ onOpenLegal, onOpenCookiePrefs }: LoginScreenProps
                     : 'Update Password'}
                 </button>
 
-                {(mode === 'forgot' || mode === 'reset') && (
+                {(mode === 'forgot' || mode === 'reset' || (mode === 'signin' && mfaChallengeToken)) && (
                   <button
                     type="button"
                     onClick={() => switchMode('signin')}

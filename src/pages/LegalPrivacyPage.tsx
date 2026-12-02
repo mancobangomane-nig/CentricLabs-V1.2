@@ -125,13 +125,21 @@ export function LegalPrivacyPage({ onOpenLegal, onOpenCookiePrefs }: LegalPrivac
             </p>
             {user?.consent?.acceptedPrivacyAt && (
               <p className="text-xs text-stone-600">
-                Accepted on {new Date(user.consent.acceptedPrivacyAt).toLocaleString('en-ZA')}
+                Accepted on{' '}
+                {new Date(user.consent.acceptedPrivacyAt).toLocaleString('en-ZA', {
+                  timeZone: 'Africa/Johannesburg',
+                })}{' '}
+                SAST
                 {user.consent.ip ? ` · IP recorded: ${user.consent.ip}` : ''}
               </p>
             )}
             <p className="text-xs text-stone-600">
               Encryption at rest (DATA_ENCRYPTION_KEY):{' '}
-              <strong className="text-[#231F1B]">{meta.encryptionAtRest ? 'AES-256-GCM Active' : 'Not configured'}</strong>
+              <strong className="text-[#231F1B]">
+                {meta.encryptionAtRest
+                  ? `AES-256-GCM Active${meta.encryption?.activeKeyId ? ` (Key: ${meta.encryption.activeKeyId})` : ''}`
+                  : 'Not configured (Mandatory in Production)'}
+              </strong>
             </p>
           </div>
 
@@ -348,7 +356,10 @@ export function LegalPrivacyPage({ onOpenLegal, onOpenCookiePrefs }: LegalPrivac
                   {auditLog.map((entry) => (
                     <tr key={entry.id}>
                       <td className="px-4 py-2.5 font-mono text-stone-600">
-                        {new Date(entry.timestamp).toLocaleString('en-ZA')}
+                        {new Date(entry.timestamp).toLocaleString('en-ZA', {
+                          timeZone: 'Africa/Johannesburg',
+                        })}{' '}
+                        SAST
                       </td>
                       <td className="px-4 py-2.5 font-medium text-[#231F1B]">{entry.actorEmail || entry.actorName || '—'}</td>
                       <td className="px-4 py-2.5 font-mono text-[#A0431C]">{entry.action}</td>

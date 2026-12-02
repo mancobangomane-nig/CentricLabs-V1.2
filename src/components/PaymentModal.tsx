@@ -1,8 +1,8 @@
 import React, { useEffect, useId, useState } from 'react';
-import { Banknote, CheckCircle2, CreditCard, Landmark, QrCode, Smartphone } from 'lucide-react';
+import { AlertTriangle, Banknote, CheckCircle2, CreditCard, Landmark, QrCode, Smartphone } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { PaymentMethod, QuoteInvoice } from '../types';
-import { formatZAR, getDocumentBalance } from '../utils/format';
+import { formatZAR, getDocumentBalance, getTodayISO } from '../utils/format';
 import { Modal } from './Modal';
 
 interface PaymentModalProps {
@@ -20,15 +20,18 @@ const METHODS: { id: PaymentMethod; label: string; desc: string; icon: React.Com
 ];
 
 export function PaymentModal({ doc, onClose }: PaymentModalProps) {
-  const { recordPayment, settings } = useApp();
-  const balance = getDocumentBalance(doc);
+  const { documents, recordPayment, settings } = useApp();
+  const balance = getDocumentBalance(doc, documents);
   const [selected, setSelected] = useState<PaymentMethod>('EFT');
   const [amountInput, setAmountInput] = useState(balance.balanceDue.toFixed(2));
+  const [payDate, setPayDate] = useState(getTodayISO());
   const [reference, setReference] = useState(doc.number);
+  const [requiresDuplicateConfirm, setRequiresDuplicateConfirm] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   const amountId = useId();
+  const dateId = useId();
   const refId = useId();
   const errId = useId();
 
@@ -43,8 +46,7 @@ export function PaymentModal({ doc, onClose }: PaymentModalProps) {
     parsedAmount >= 0.01 &&
     parsedAmount <= balance.balanceDue + 0.0001;
 
-  const handleConfirm = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitPayment = async (allowDuplicate: boolean) => {
     if (!amountValid) {
       setError(`Enter a valid amount between R 0.01 and ${formatZAR(balance.balanceDue)}.`);
       return;
@@ -52,8 +54,14 @@ export function PaymentModal({ doc, onClose }: PaymentModalProps) {
     setError('');
     setBusy(true);
     try {
-      const res = await recordPayment(doc.id, Number(parsedAmount.toFixed(2)), selected, reference.trim());
+      const res = await recordPayment(doc.id, Number(parsedAmount.toFixed(2)), selected, reference.trim(), {
+        date: payDate,
+        allowDuplicate,
+      });
       if (!res.ok) {
+        if (res.requiresDuplicateConfirm) {
+          setRequiresDuplicateConfirm(true);
+        }
         setError(res.error);
         return;
       }
@@ -61,6 +69,11 @@ export function PaymentModal({ doc, onClose }: PaymentModalProps) {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitPayment(false);
   };
 
   return (
@@ -94,27 +107,47 @@ export function PaymentModal({ doc, onClose }: PaymentModalProps) {
       }
     >
       <form id="record-payment-form" onSubmit={handleConfirm} className="space-y-4">
-        <div className="bg-stone-50 border border-stone-200 rounded-lg p-4 grid grid-cols-2 gap-3 text-sm">
+        <div className="bg-stone-50 border border-stone-200 rounded-lg p-4 grid grid-cols-2 sm:grid-cols-3 gap-3 text-sm">
           <div>
             <div className="text-xs font-medium text-stone-600">Invoice Total</div>
-            <div className="font-mono font-semibold text-[#231F1B] mt-0.5">{formatZAR(balance.total)}</div>
+            <div className="font-mono font-semibold text-[#231F1B] tabular-nums mt-0.5">{formatZAR(balance.total)}</div>
           </div>
-          <div className="text-right">
-            <div className="text-xs font-medium text-stone-600">Balance Due</div>
-            <div className="font-mono font-bold text-lg text-[#A0431C] mt-0.5">{formatZAR(balance.balanceDue)}</div>
+          {balance.creditedAmount > 0 && (
+            <div>
+              <div className="text-xs font-medium text-stone-600">Credited</div>
+              <div className="font-mono font-semibold text-stone-700 tabular-nums mt-0.5">
+                -{formatZAR(balance.creditedAmount)}
+              </div>
+            </div>
+          )}
+          <div className={balance.creditedAmount > 0 ? 'text-right' : 'col-span-1 text-right'}>
+            <div className="text-xs font-medium text-stone-600">Net Balance Due</div>
+            <div className="font-mono font-bold text-lg text-[#A0431C] tabular-nums mt-0.5">
+              {formatZAR(balance.balanceDue)}
+            </div>
           </div>
         </div>
 
         {error && (
-          <div role="alert" id={errId} className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800">
-            {error}
+          <div role="alert" id={errId} className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800 space-y-2">
+            <div>{error}</div>
+            {requiresDuplicateConfirm && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void submitPayment(true)}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-800 text-white hover:bg-amber-900"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" /> Confirm Intentional Duplicate Payment
+              </button>
+            )}
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
             <label htmlFor={amountId} className="block text-sm font-medium text-stone-800 mb-1">
-              Payment Amount (ZAR) <span className="text-red-700">*</span>
+              Amount (ZAR) <span className="text-red-700">*</span>
             </label>
             <input
               id={amountId}
@@ -123,12 +156,30 @@ export function PaymentModal({ doc, onClose }: PaymentModalProps) {
               value={amountInput}
               onChange={(e) => {
                 setAmountInput(e.target.value);
-                if (error) setError('');
+                if (error) {
+                  setError('');
+                  setRequiresDuplicateConfirm(false);
+                }
               }}
               aria-invalid={Boolean(error)}
               aria-describedby={error ? errId : undefined}
               data-autofocus
               className="w-full px-3 py-2.5 text-base sm:text-sm font-mono border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#A0431C]"
+            />
+          </div>
+          <div>
+            <label htmlFor={dateId} className="block text-sm font-medium text-stone-800 mb-1">
+              Payment Date
+            </label>
+            <input
+              id={dateId}
+              type="date"
+              value={payDate}
+              onChange={(e) => {
+                setPayDate(e.target.value);
+                if (requiresDuplicateConfirm) setRequiresDuplicateConfirm(false);
+              }}
+              className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#A0431C]"
             />
           </div>
           <div>
@@ -139,7 +190,10 @@ export function PaymentModal({ doc, onClose }: PaymentModalProps) {
               id={refId}
               type="text"
               value={reference}
-              onChange={(e) => setReference(e.target.value)}
+              onChange={(e) => {
+                setReference(e.target.value);
+                if (requiresDuplicateConfirm) setRequiresDuplicateConfirm(false);
+              }}
               placeholder={doc.number}
               className="w-full px-3 py-2.5 text-base sm:text-sm border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#A0431C]"
             />
@@ -156,7 +210,10 @@ export function PaymentModal({ doc, onClose }: PaymentModalProps) {
                 <button
                   key={m.id}
                   type="button"
-                  onClick={() => setSelected(m.id)}
+                  onClick={() => {
+                    setSelected(m.id);
+                    if (requiresDuplicateConfirm) setRequiresDuplicateConfirm(false);
+                  }}
                   className={`min-h-[56px] p-3 rounded-lg border text-left transition-all ${
                     active
                       ? 'border-[#A0431C] bg-orange-50/70 ring-1 ring-[#A0431C]'
